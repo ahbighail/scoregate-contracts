@@ -7,34 +7,53 @@
 # Criterion groups. The reverse is checked too: every entry needs its source file.
 set -euo pipefail
 
-CRATE_DIR="contracts/scoregate-score"
+CRATE_DIR="${CRATE_DIR:-contracts/scoregate-score}"
 MANIFEST="${CRATE_DIR}/Cargo.toml"
 STATUS=0
 
-# Names of the Criterion benchmarks, from the sources.
-mapfile -t SOURCES < <(grep -l 'criterion_main!' "${CRATE_DIR}"/benches/*.rs | xargs -n1 basename | sed 's/\.rs$//' | sort)
+# Paths (relative to CRATE_DIR) of the Criterion benchmarks, from the sources.
+mapfile -t SOURCES < <(
+  find "${CRATE_DIR}/benches" -maxdepth 1 -name '*.rs' -type f -exec grep -l 'criterion_main!' {} + 2>/dev/null \
+    | sed "s|^${CRATE_DIR}/||" \
+    | sort
+)
 
-# Names of the [[bench]] entries that disable the default harness.
+# Declared [[bench]] entries that disable the default harness, formatted as "name<TAB>path".
 mapfile -t DECLARED < <(
   awk '
-    /^\[\[bench\]\]/ { if (name != "" && harness == "false") print name; name = ""; harness = ""; in_bench = 1; next }
-    /^\[/            { if (name != "" && harness == "false") print name; name = ""; harness = ""; in_bench = 0 }
-    in_bench && /^name[[:space:]]*=/    { gsub(/.*=[[:space:]]*"|"[[:space:]]*$/, ""); name = $0 }
-    in_bench && /^harness[[:space:]]*=/ { gsub(/[[:space:]]/, ""); sub(/^harness=/, ""); harness = $0 }
-    END { if (name != "" && harness == "false") print name }
+    function emit() {
+      if (name != "" && harness == "false") {
+        resolved = (path != "" ? path : "benches/" name ".rs")
+        sub(/^\.\//, "", resolved)
+        print name "\t" resolved
+      }
+    }
+    /^\[\[bench\]\]/ { emit(); name = ""; harness = ""; path = ""; in_bench = 1; next }
+    /^\[/            { emit(); name = ""; harness = ""; path = ""; in_bench = 0 }
+    in_bench && /^name[[:space:]]*=/    { sub(/^name[[:space:]]*=[[:space:]]*"/, ""); sub(/".*/, ""); name = $0 }
+    in_bench && /^path[[:space:]]*=/    { sub(/^path[[:space:]]*=[[:space:]]*"/, ""); sub(/".*/, ""); path = $0 }
+    in_bench && /^harness[[:space:]]*=/ { sub(/^harness[[:space:]]*=[[:space:]]*/, ""); sub(/[[:space:]#].*/, ""); harness = $0 }
+    END { emit() }
   ' "${MANIFEST}" | tr -d '\r' | sort
 )
 
-for name in "${SOURCES[@]}"; do
-  if ! printf '%s\n' "${DECLARED[@]}" | grep -Fxq "${name}"; then
-    echo "benches/${name}.rs uses criterion_main! but has no [[bench]] entry with harness = false in ${MANIFEST}" >&2
+DECLARED_PATHS=()
+for entry in ${DECLARED[@]+"${DECLARED[@]}"}; do
+  DECLARED_PATHS+=("${entry#*$'\t'}")
+done
+
+for src in ${SOURCES[@]+"${SOURCES[@]}"}; do
+  if [[ ${#DECLARED_PATHS[@]} -eq 0 ]] || ! printf '%s\n' "${DECLARED_PATHS[@]}" | grep -Fxq "${src}"; then
+    echo "${src} uses criterion_main! but has no [[bench]] entry with harness = false in ${MANIFEST}" >&2
     STATUS=1
   fi
 done
 
-for name in "${DECLARED[@]}"; do
-  if [[ ! -f "${CRATE_DIR}/benches/${name}.rs" ]]; then
-    echo "[[bench]] ${name} in ${MANIFEST} has no benches/${name}.rs" >&2
+for entry in ${DECLARED[@]+"${DECLARED[@]}"}; do
+  name="${entry%%$'\t'*}"
+  path="${entry#*$'\t'}"
+  if [[ ! -f "${CRATE_DIR}/${path}" ]]; then
+    echo "[[bench]] ${name} in ${MANIFEST} has no ${path}" >&2
     STATUS=1
   fi
 done

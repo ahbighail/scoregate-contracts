@@ -9,11 +9,13 @@ failure-injection run it pins every per-entry accepted/rejected tally. A fixture
 count differs from its number of entries, or a failure scenario that reports an error, fails
 regardless of the baseline. Baselines change only through a reviewed commit that runs --update.
 """
+import argparse
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 REPLAY_DIR = os.path.join(ROOT, "tools", "replay")
@@ -23,7 +25,7 @@ HASH_FIELDS = ["transactions_hash", "events_hash", "config_hash", "bundle_hash"]
 
 
 def run_replay(*args):
-    cmd = ["cargo", "run", "-q", "--manifest-path", os.path.join(REPLAY_DIR, "Cargo.toml"), "--"] + list(args)
+    cmd = ["cargo", "run", "--locked", "-q", "--manifest-path", os.path.join(REPLAY_DIR, "Cargo.toml"), "--"] + list(args)
     done = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
     if done.returncode != 0:
         sys.exit("replay %s failed (exit %d):\n%s" % (" ".join(args), done.returncode, done.stderr))
@@ -64,16 +66,54 @@ def collect(problems):
     return result
 
 
-def main():
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Replay the committed fixtures and compare the results with the reviewed baseline.",
+        allow_abbrev=False,
+    )
+    parser.add_argument(
+        "--update",
+        action="store_true",
+        help="rewrite tools/replay/baselines/expected.json",
+    )
+    return parser.parse_args(argv)
+
+
+def write_baseline_atomically(path, data):
+    """Write JSON baseline to a sibling temporary file and atomically replace target."""
+    baseline_dir = os.path.dirname(path)
+    os.makedirs(baseline_dir, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=baseline_dir,
+            prefix=".expected.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = handle.name
+            json.dump(data, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None and os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+
+def main(argv=None):
+    args = parse_args(argv)
     problems = []
     actual = collect(problems)
-    if "--update" in sys.argv:
+    if args.update:
         if problems:
             sys.exit("not updating the baseline:\n  " + "\n  ".join(problems))
-        os.makedirs(os.path.dirname(BASELINE), exist_ok=True)
-        with open(BASELINE, "w", encoding="utf-8", newline="\n") as handle:
-            json.dump(actual, handle, indent=2, sort_keys=True)
-            handle.write("\n")
+        write_baseline_atomically(BASELINE, actual)
         print("wrote", os.path.relpath(BASELINE, ROOT))
         return 0
     if not os.path.isfile(BASELINE):
