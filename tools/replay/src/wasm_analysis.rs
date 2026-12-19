@@ -104,6 +104,23 @@ pub struct SizeRegression {
     pub severity: RegressionSeverity,
 }
 
+/// Size saving result for a module that shrank or was removed
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SizeSaving {
+    /// Module or feature that shrank or was removed
+    pub name: String,
+    /// Previous size in bytes
+    pub previous_size: u64,
+    /// Current size in bytes (0 if removed)
+    pub current_size: u64,
+    /// Size decrease in bytes
+    pub saved_bytes: u64,
+    /// Percentage decrease
+    pub saved_percent: f64,
+    /// Whether the module was completely removed from the current binary
+    pub removed: bool,
+}
+
 /// Regression severity classification, ordered from least to most severe
 #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq, Ord, PartialOrd)]
 #[serde(rename_all = "snake_case")]
@@ -160,6 +177,8 @@ pub struct WasmBinaryComparison {
     pub total_percentage_change: f64,
     /// Detected regressions
     pub regressions: Vec<SizeRegression>,
+    /// Detected size savings (smaller or removed modules)
+    pub savings: Vec<SizeSaving>,
     /// Major changes requiring review
     pub requires_review: bool,
 }
@@ -241,16 +260,21 @@ pub fn compare_binaries(
     };
 
     let mut regressions = Vec::new();
-    let mut module_map: HashMap<String, u64> = HashMap::new();
+    let mut savings = Vec::new();
+    let mut prev_map: HashMap<String, u64> = HashMap::new();
+    let mut curr_map: HashMap<String, u64> = HashMap::new();
 
-    // Build map of previous sizes
+    // Build maps of previous and current module sizes
     for module in &previous.modules {
-        module_map.insert(module.name.clone(), module.bytes);
+        prev_map.insert(module.name.clone(), module.bytes);
+    }
+    for module in &current.modules {
+        curr_map.insert(module.name.clone(), module.bytes);
     }
 
-    // Check current modules for regressions
+    // Check current modules for regressions and size reductions
     for module in &current.modules {
-        if let Some(prev_size) = module_map.get(&module.name) {
+        if let Some(prev_size) = prev_map.get(&module.name) {
             if module.bytes > *prev_size {
                 let increase = module.bytes as i64 - *prev_size as i64;
                 let increase_percent = if *prev_size > 0 {
@@ -268,7 +292,38 @@ pub fn compare_binaries(
                     increase_percent,
                     severity,
                 });
+            } else if module.bytes < *prev_size {
+                let saved_bytes = *prev_size - module.bytes;
+                let saved_percent = if *prev_size > 0 {
+                    (saved_bytes as f64 / *prev_size as f64) * 100.0
+                } else {
+                    0.0
+                };
+
+                savings.push(SizeSaving {
+                    name: module.name.clone(),
+                    previous_size: *prev_size,
+                    current_size: module.bytes,
+                    saved_bytes,
+                    saved_percent,
+                    removed: false,
+                });
             }
+        }
+    }
+
+    // Check for modules removed from the current binary
+    for module in &previous.modules {
+        if !curr_map.contains_key(&module.name) {
+            let saved_percent = if module.bytes > 0 { 100.0 } else { 0.0 };
+            savings.push(SizeSaving {
+                name: module.name.clone(),
+                previous_size: module.bytes,
+                current_size: 0,
+                saved_bytes: module.bytes,
+                saved_percent,
+                removed: true,
+            });
         }
     }
 
@@ -281,6 +336,9 @@ pub fn compare_binaries(
         }
     });
 
+    // Sort savings by saved bytes descending, then name ascending
+    savings.sort_by(|a, b| b.saved_bytes.cmp(&a.saved_bytes).then_with(|| a.name.cmp(&b.name)));
+
     let requires_review =
         total_percentage_change > 2.0 || regressions.iter().any(|r| r.severity == RegressionSeverity::Severe);
 
@@ -290,6 +348,7 @@ pub fn compare_binaries(
         total_difference_bytes,
         total_percentage_change,
         regressions,
+        savings,
         requires_review,
     }
 }
@@ -415,6 +474,36 @@ mod tests {
 
         let comparison = compare_binaries(prev, curr);
         assert!(comparison.regressions.is_empty()); // Improvement, not regression
+        assert_eq!(comparison.savings.len(), 1);
+        assert_eq!(comparison.savings[0].name, "score");
+        assert_eq!(comparison.savings[0].saved_bytes, 50000);
+        assert!(!comparison.savings[0].removed);
+    }
+
+    #[test]
+    fn test_size_savings_for_shrinking_and_removed_modules() {
+        let mut prev = WasmBinaryAnalysis::new(1000000);
+        prev.add_module("score", 500000, SizeCategory::Core);
+        prev.add_module("legacy", 100000, SizeCategory::Feature);
+        prev.add_module("validator", 200000, SizeCategory::Feature);
+
+        let mut curr = WasmBinaryAnalysis::new(750000);
+        curr.add_module("score", 350000, SizeCategory::Core); // shrank by 150000
+        curr.add_module("validator", 200000, SizeCategory::Feature); // unchanged
+
+        let comparison = compare_binaries(prev, curr);
+        assert!(comparison.regressions.is_empty());
+        assert_eq!(comparison.savings.len(), 2);
+        assert_eq!(comparison.savings[0].name, "score");
+        assert_eq!(comparison.savings[0].saved_bytes, 150000);
+        assert_eq!(comparison.savings[0].saved_percent, 30.0);
+        assert!(!comparison.savings[0].removed);
+        assert_eq!(comparison.savings[1].name, "legacy");
+        assert_eq!(comparison.savings[1].previous_size, 100000);
+        assert_eq!(comparison.savings[1].current_size, 0);
+        assert_eq!(comparison.savings[1].saved_bytes, 100000);
+        assert_eq!(comparison.savings[1].saved_percent, 100.0);
+        assert!(comparison.savings[1].removed);
     }
 
     #[test]
