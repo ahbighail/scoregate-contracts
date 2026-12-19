@@ -22,8 +22,10 @@ from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# [text](target), [text](<target with spaces>), and optional "title". Images match the same way.
-INLINE_LINK = re.compile(r"\[[^\]]*\]\(\s*(?:<([^>]*)>|([^)\s]*))(?:\s+[\"'][^)]*[\"'])?\s*\)")
+# [text](target), [text](<target with spaces>), and optional "title" or 'title'. Images match the same way.
+INLINE_LINK = re.compile(
+    r"\[[^\]]*\]\(\s*(?:<([^>]*)>|([^)\s]*))(?:\s+(?:\"(?:\\.|[^\"])*\"|'(?:\\.|[^'])*'))?\s*\)"
+)
 # [label]: target
 REFERENCE_LINK = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*(?:<([^>]*)>|(\S+))", re.MULTILINE)
 SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
