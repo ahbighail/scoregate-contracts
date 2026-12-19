@@ -146,7 +146,7 @@ strip_quotes() {
 load_manifest() {
   [ -f "$MANIFEST_PATH" ] || die "deployment manifest not found: $MANIFEST_PATH"
 
-  local line key value line_no=0
+  local line key value line_no=0 seen_entries="" first_line
   while IFS= read -r line || [ -n "$line" ]; do
     line_no=$((line_no + 1))
     line="$(trim "$line")"
@@ -163,6 +163,15 @@ load_manifest() {
     key="$(trim "${line%%=*}")"
     value="$(trim "${line#*=}")"
     value="$(strip_quotes "$value")"
+
+    case "$seen_entries" in
+      *"|${key}:"*)
+        first_line="${seen_entries#*|${key}:}"
+        first_line="${first_line%%|*}"
+        die "duplicate manifest key '$key' in $MANIFEST_PATH: first declared on line $first_line, repeated on line $line_no"
+        ;;
+    esac
+    seen_entries="${seen_entries}|${key}:${line_no}|"
 
     case "$key" in
       SCHEMA_VERSION) SCHEMA_VERSION="$value" ;;

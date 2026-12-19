@@ -42,6 +42,8 @@ cp "$fixture_lock" "$fixture_worktree/Cargo.lock"
 
 (
     cd "$fixture_worktree"
+    private_target_dir="$fixture_worktree/target"
+    CARGO_TARGET_DIR="$private_target_dir" \
     RUSTC_BOOTSTRAP=1 \
         RUSTFLAGS="-Zcrate-attr=feature(unsigned_is_multiple_of)" \
         cargo +1.85.0 build \
@@ -49,7 +51,7 @@ cp "$fixture_lock" "$fixture_worktree/Cargo.lock"
             --release \
             -p ledgerlens-score \
             --locked
-    wasm-opt target/wasm32-unknown-unknown/release/ledgerlens_score.wasm \
+    wasm-opt "$private_target_dir/wasm32-unknown-unknown/release/ledgerlens_score.wasm" \
         -o ledgerlens-score-v3-8336828.wasm \
         -Oz \
         --disable-reference-types \
