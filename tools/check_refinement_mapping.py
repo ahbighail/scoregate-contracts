@@ -220,9 +220,17 @@ MODULE_PATH_RE = re.compile(r"\b([a-z_][a-z0-9_]*)::([A-Za-z_][A-Za-z0-9_]*)\b")
 FIELD_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*)\.([a-z_]\w*)\b")
 
 
-def extract_candidates(span: str) -> list[tuple[str, str]]:
-    """Return (symbol, kind) pairs referenced by one backtick span."""
-    out: list[tuple[str, str]] = []
+class UnterminatedFenceError(Exception):
+    """Raised when a fenced code block is opened but never closed."""
+
+    def __init__(self, line_no: int) -> None:
+        self.line_no = line_no
+        super().__init__(f"unterminated code fence starting at line {line_no}")
+
+
+def extract_candidates(span: str) -> list[tuple[str, str, int]]:
+    """Return (symbol, kind, line_offset) tuples referenced by one backtick span."""
+    out: list[tuple[str, str, int]] = []
     seen = set()
 
     # Spans that are file paths, invariant labels, or pure prose are not
@@ -236,31 +244,32 @@ def extract_candidates(span: str) -> list[tuple[str, str]]:
     # fenced code snippet) so comment prose is not treated as symbols.
     span = re.sub(r"//[^\n]*", "", span)
 
-    def add(sym: str, kind: str) -> None:
+    def add(sym: str, kind: str, offset: int) -> None:
         key = (sym, kind)
         if key not in seen:
             seen.add(key)
-            out.append(key)
+            line_offset = span[:offset].count("\n")
+            out.append((sym, kind, line_offset))
 
     # Enum-constant paths: DataKeyD::BurstCapacity, EmbargoExpiry::Indefinite
     for m in ENUM_PATH_RE.finditer(span):
-        add(m.group(2), "enum_variant")
+        add(m.group(2), "enum_variant", m.start(2))
     # Module paths: constants::MAX_COOLDOWN_SECS
     for m in MODULE_PATH_RE.finditer(span):
-        add(m.group(1), "module")
-        add(m.group(2), "module_symbol")
+        add(m.group(1), "module", m.start(1))
+        add(m.group(2), "module_symbol", m.start(2))
     # Struct field refs: RiskScore.score, TokenBucket.last_refill
     for m in FIELD_RE.finditer(span):
-        add(m.group(2), "field")
+        add(m.group(2), "field", m.start(2))
     # Function calls: submit_score(...), is_embargoed(env, wallet)
     for m in CALL_RE.finditer(span):
-        add(m.group(1), "fn")
+        add(m.group(1), "fn", m.start(1))
     # SCREAMING constants: DEFAULT_COOLDOWN_SECS, MAX_SCORE
     for m in SCREAMING_RE.finditer(span):
-        add(m.group(1), "const")
+        add(m.group(1), "const", m.start(1))
     # CamelCase types / enum variants / spec entities
     for m in CAMEL_RE.finditer(span):
-        add(m.group(1), "type")
+        add(m.group(1), "type", m.start(1))
 
     return out
 
@@ -271,12 +280,14 @@ def iter_spans(text: str):
     lines = text.splitlines()
     in_fence = False
     fence_buf: list[str] = []
+    fence_open = 0
     fence_start = 0
     for i, line in enumerate(lines, start=1):
         if line.strip().startswith("```"):
             if not in_fence:
                 in_fence = True
                 fence_buf = []
+                fence_open = i
                 fence_start = i + 1
             else:
                 in_fence = False
@@ -288,6 +299,8 @@ def iter_spans(text: str):
         # inline spans on this line
         for m in re.finditer(r"`([^`]+)`", line):
             yield i, m.group(1)
+    if in_fence:
+        raise UnterminatedFenceError(fence_open)
 
 
 # ── The check ─────────────────────────────────────────────────────────────────
@@ -308,10 +321,10 @@ def check_mapping(mapping: Path, rust_index: dict, tla_index: set,
 
     checked = 0
     for line_no, span in iter_spans(text):
-        for sym, kind in extract_candidates(span):
+        for sym, kind, line_offset in extract_candidates(span):
             checked += 1
             if not resolve(sym, kind):
-                failures.append((line_no, sym, kind, span))
+                failures.append((line_no + line_offset, sym, kind, span))
 
     if verbose:
         print(f"checked {checked} symbol references in {mapping.name}")
@@ -321,7 +334,11 @@ def check_mapping(mapping: Path, rust_index: dict, tla_index: set,
 def run_check(mapping: Path, verbose: bool = False) -> int:
     rust_index = build_rust_index()
     tla_index = build_tla_index()
-    failures = check_mapping(mapping, rust_index, tla_index, verbose=verbose)
+    try:
+        failures = check_mapping(mapping, rust_index, tla_index, verbose=verbose)
+    except UnterminatedFenceError as exc:
+        print(f"ERROR: {mapping.name}: {exc}")
+        return 1
 
     if failures:
         print(f"ERROR: {mapping.name} references symbols that do not exist "
@@ -344,31 +361,35 @@ def run_check(mapping: Path, verbose: bool = False) -> int:
 
 # ── Self-test: the checker must flag drift and pass on the fixed mapping ──────
 
-def selftest() -> int:
+def selftest(mapping: Path = MAPPING) -> int:
     verbose = True
     rust_index = build_rust_index()
     tla_index = build_tla_index()
 
-    # 1. Passes on the real (fixed) mapping.
-    real_failures = check_mapping(MAPPING, rust_index, tla_index, verbose=True)
+    # 1. Passes on the selected (fixed) mapping.
+    try:
+        real_failures = check_mapping(mapping, rust_index, tla_index, verbose=True)
+    except UnterminatedFenceError as exc:
+        print(f"SELFTEST FAIL: {mapping.name}: {exc}")
+        return 1
     if real_failures:
         print("SELFTEST FAIL: real mapping must pass, but failed on:")
         for line_no, sym, kind, span in real_failures:
             print(f"  line {line_no}: {sym!r} ({kind}) in {span[:60]!r}")
         return 1
-    print("SELFTEST PASS (1/3): real mapping has no missing symbols")
+    print(f"SELFTEST PASS (1/3): {mapping.name} has no missing symbols")
 
     # 2. Fails when a real symbol reference is replaced by a bogus one.
     bogus = "definitely_missing_symbol_928"
-    original = MAPPING.read_text(encoding="utf-8")
+    original = mapping.read_text(encoding="utf-8")
     # replace a function reference that definitely appears in the doc
     injected = original.replace("submit_consensus_score", bogus)
     if injected == original:
         print("SELFTEST FAIL: could not inject a bogus reference "
-              "(submit_consensus_score not found in mapping)")
+              f"(submit_consensus_score not found in {mapping.name})")
         return 1
     with tempfile.TemporaryDirectory() as tmp:
-        bad_mapping = Path(tmp) / "refinement-mapping.md"
+        bad_mapping = Path(tmp) / mapping.name
         bad_mapping.write_text(injected, encoding="utf-8")
         bad_failures = check_mapping(bad_mapping, rust_index, tla_index,
                                      verbose=True)
@@ -383,10 +404,10 @@ def selftest() -> int:
     injected_key = original.replace("BurstCapacity", bogus_key)
     if injected_key == original:
         print("SELFTEST FAIL: could not inject a bogus storage-key variant "
-              "(BurstCapacity not found in mapping)")
+              f"(BurstCapacity not found in {mapping.name})")
         return 1
     with tempfile.TemporaryDirectory() as tmp:
-        bad_mapping = Path(tmp) / "refinement-mapping.md"
+        bad_mapping = Path(tmp) / mapping.name
         bad_mapping.write_text(injected_key, encoding="utf-8")
         bad_key_failures = check_mapping(bad_mapping, rust_index, tla_index,
                                          verbose=True)
@@ -415,7 +436,7 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.selftest:
-        return selftest()
+        return selftest(args.mapping)
 
     verbose = not args.quiet
     return run_check(args.mapping, verbose=verbose)

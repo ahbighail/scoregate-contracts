@@ -121,6 +121,20 @@ def format_state(state: State) -> str:
     )
 
 
+def print_counterexample(steps: dict[State, Step], target: State) -> None:
+    print(f"first counterexample: {format_state(target)}")
+    for problem in violations(target):
+        print(f"  {problem}")
+    print("counterexample trace:")
+    trace = trace_to(steps, target)
+    if trace:
+        print(f"  Init(-): {format_state(trace[0].before)}")
+    elif target in steps:
+        print(f"  Init(-): {format_state(target)}")
+    for step in trace:
+        print(f"  {step.action}({step.signer}): {format_state(step.after)}")
+
+
 def main() -> int:
     ok = True
 
@@ -131,8 +145,7 @@ def main() -> int:
     print(f"invariant violations: {len(broken)}")
     if broken:
         ok = False
-        for state in broken[:5]:
-            print(f"  {format_state(state)} -> {violations(state)}")
+        print_counterexample(steps, broken[0])
     else:
         print("INV-UPG-1, INV-UPG-2, INV-UPG-4: PASS on the complete reachable state space")
 
@@ -146,13 +159,7 @@ def main() -> int:
         print("ERROR: expected a counterexample but the mutation was not detected")
         ok = False
     else:
-        target = mutated_broken[0]
-        print(f"first counterexample: {format_state(target)}")
-        for problem in violations(target):
-            print(f"  {problem}")
-        print("counterexample trace:")
-        for step in trace_to(mutated_steps, target):
-            print(f"  {step.action}({step.signer}): {format_state(step.after)}")
+        print_counterexample(mutated_steps, mutated_broken[0])
 
     print()
     print("=== Reset-after-mutation property ===")
