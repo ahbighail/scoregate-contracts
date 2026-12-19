@@ -28,12 +28,12 @@ jobs:
       contents: read
     steps:
       # ── Checkout ──────────────────────────────────────────────────────────────
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
 
       # ── Pin Rust toolchain (must match rust-toolchain.toml and ci.yml) ────────
       # ci.yml uses dtolnay/rust-toolchain@master with toolchain "1.81.0" and
       # target wasm32-unknown-unknown. We replicate exactly.
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772  # master (2026-08-05)
         with:
           toolchain: "1.81.0"
           targets: wasm32-unknown-unknown
@@ -88,14 +88,14 @@ jobs:
 
       # ── Upload artifacts for publish-release job ──────────────────────────────
       - name: Upload optimized WASM
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08  # v4.6.1
         with:
           name: scoregate-score-optimized-wasm
           path: target/wasm32-unknown-unknown/release/scoregate_score.optimized.wasm
           retention-days: 90
 
       - name: Upload optimized WASM SHA-256 manifest
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08  # v4.6.1
         with:
           name: scoregate-score-optimized-wasm-sha256
           path: target/scoregate_score.optimized.wasm.sha256
@@ -125,8 +125,8 @@ jobs:
     outputs:
       verified-sha256: ${{ steps.compare.outputs.verified-sha256 }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772  # master (2026-08-05)
         with:
           toolchain: "1.81.0"
           targets: wasm32-unknown-unknown
@@ -147,7 +147,7 @@ jobs:
           echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
           echo "Run 1 SHA-256: $SHA"
       - name: Upload WASM artifact (run 1)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08  # v4.6.1
         with:
           name: wasm-run-1
           path: ${{ github.workspace }}/target-run-1/wasm32-unknown-unknown/release/scoregate_score.wasm
@@ -169,7 +169,7 @@ jobs:
           echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
           echo "Run 2 SHA-256: $SHA"
       - name: Upload WASM artifact (run 2)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08  # v4.6.1
         with:
           name: wasm-run-2
           path: ${{ github.workspace }}/target-run-2/wasm32-unknown-unknown/release/scoregate_score.wasm
@@ -199,7 +199,7 @@ jobs:
       contents: write
     needs: [reproducibility-check]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
           fetch-depth: 0
           ref: ${{ github.ref }}
