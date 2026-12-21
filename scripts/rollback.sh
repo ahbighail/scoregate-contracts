@@ -5,11 +5,13 @@ ROLLBACK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$ROLLBACK_DIR/.." && pwd)"
 
 DRY_RUN=false
+RESUME=false
 POSITIONAL=()
 
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=true ;;
+    --resume) RESUME=true ;;
     --help)
       sed -n '3,20p' "$0"
       exit 0
@@ -60,33 +62,86 @@ fi
 PREVIOUS_WASM_HASH=$(sha256sum "$PREVIOUS_WASM_PATH" | awk '{print $1}')
 log "Previous WASM SHA-256: $PREVIOUS_WASM_HASH"
 
+# ── Resume check ──────────────────────────────────────────────
+# When resuming, verify the pending upgrade matches the reviewed previous WASM
+# and that its executable_after time has passed before continuing.
+if [ "$RESUME" = true ]; then
+  log "Resume: checking pending upgrade before continuing"
+  if [ "$DRY_RUN" = true ]; then
+    echo "[dry-run] soroban contract invoke --id $TARGET_CONTRACT_ID --source $ADMIN_IDENTITY --network $NETWORK -- get_pending_upgrade"
+    echo "[dry-run] Verify pending new_wasm_hash == $PREVIOUS_WASM_HASH and executable_after <= now before executing."
+  else
+    PENDING_OUTPUT=$(soroban contract invoke \
+      --id "$TARGET_CONTRACT_ID" \
+      --source "$ADMIN_IDENTITY" \
+      --network "$NETWORK" \
+      -- \
+      get_pending_upgrade 2>&1 || true)
+    log "Pending upgrade output: $PENDING_OUTPUT"
+
+    PENDING_HASH=$(printf '%s' "$PENDING_OUTPUT" | grep -oE '[0-9a-fA-F]{64}' | head -n1 || true)
+    if [ -z "$PENDING_HASH" ]; then
+      log "ERROR: No pending upgrade found to resume."
+      exit 1
+    fi
+    if [ "$PENDING_HASH" != "$PREVIOUS_WASM_HASH" ]; then
+      log "ERROR: Pending upgrade hash does not match the reviewed previous WASM."
+      log "   Expected: $PREVIOUS_WASM_HASH"
+      log "   Pending:  $PENDING_HASH"
+      exit 1
+    fi
+    log "Pending upgrade hash matches the previous WASM: $PENDING_HASH"
+
+    EXECUTABLE_AFTER=$(printf '%s' "$PENDING_OUTPUT" | grep -oE 'executable_after[^0-9]*[0-9]+' | grep -oE '[0-9]+' | head -n1 || true)
+    if [ -n "$EXECUTABLE_AFTER" ]; then
+      NOW=$(date +%s)
+      if [ "$NOW" -lt "$EXECUTABLE_AFTER" ]; then
+        log "ERROR: Upgrade delay has not elapsed yet (executable_after=$EXECUTABLE_AFTER, now=$NOW)."
+        log "   Re-run with --resume after the delay matures."
+        exit 1
+      fi
+      log "Upgrade delay has elapsed (executable_after=$EXECUTABLE_AFTER, now=$NOW)."
+    else
+      log "WARNING: Could not parse executable_after from pending upgrade output; proceeding."
+    fi
+  fi
+fi
+
 # ── Step 0: Install the previous WASM ─────────────────────────
-log "Step 0: Installing previous WASM binary to ledger"
-if [ "$DRY_RUN" = true ]; then
-  echo "[dry-run] soroban contract install --wasm $PREVIOUS_WASM_PATH --source $ADMIN_IDENTITY --network $NETWORK"
+if [ "$RESUME" = true ]; then
+  log "Step 0: Skipping install (resuming existing proposal)"
 else
-  INSTALL_OUTPUT=$(soroban contract install \
-    --wasm "$PREVIOUS_WASM_PATH" \
-    --source "$ADMIN_IDENTITY" \
-    --network "$NETWORK" 2>&1)
-  log "Install output: $INSTALL_OUTPUT"
+  log "Step 0: Installing previous WASM binary to ledger"
+  if [ "$DRY_RUN" = true ]; then
+    echo "[dry-run] soroban contract install --wasm $PREVIOUS_WASM_PATH --source $ADMIN_IDENTITY --network $NETWORK"
+  else
+    INSTALL_OUTPUT=$(soroban contract install \
+      --wasm "$PREVIOUS_WASM_PATH" \
+      --source "$ADMIN_IDENTITY" \
+      --network "$NETWORK" 2>&1)
+    log "Install output: $INSTALL_OUTPUT"
+  fi
 fi
 
 # ── Step 1: Propose the previous WASM ─────────────────────────
-log "Step 1: Proposing rollback upgrade (previous WASM hash)"
-if [ "$DRY_RUN" = true ]; then
-  ROLLBACK_PROPOSAL_ID="<PROPOSAL_ID_PLACEHOLDER>"
-  echo "[dry-run] soroban contract invoke --id $TARGET_CONTRACT_ID --source $ADMIN_IDENTITY --network $NETWORK -- propose_upgrade --admin-signers '["\"$ADMIN_ADDRESS\""]' --new-wasm-hash $PREVIOUS_WASM_HASH"
+if [ "$RESUME" = true ]; then
+  log "Step 1: Skipping propose (resuming existing proposal)"
 else
-  PROPOSAL_OUTPUT=$(soroban contract invoke \
-    --id "$TARGET_CONTRACT_ID" \
-    --source "$ADMIN_IDENTITY" \
-    --network "$NETWORK" \
-    -- \
-    propose_upgrade \
-    --admin-signers "[\"$ADMIN_ADDRESS\"]" \
-    --new-wasm-hash "$PREVIOUS_WASM_HASH" 2>&1)
-  log "Proposal output: $PROPOSAL_OUTPUT"
+  log "Step 1: Proposing rollback upgrade (previous WASM hash)"
+  if [ "$DRY_RUN" = true ]; then
+    ROLLBACK_PROPOSAL_ID="<PROPOSAL_ID_PLACEHOLDER>"
+    echo "[dry-run] soroban contract invoke --id $TARGET_CONTRACT_ID --source $ADMIN_IDENTITY --network $NETWORK -- propose_upgrade --admin-signers '[\"$ADMIN_ADDRESS\"]' --new-wasm-hash $PREVIOUS_WASM_HASH"
+  else
+    PROPOSAL_OUTPUT=$(soroban contract invoke \
+      --id "$TARGET_CONTRACT_ID" \
+      --source "$ADMIN_IDENTITY" \
+      --network "$NETWORK" \
+      -- \
+      propose_upgrade \
+      --admin-signers "[\"$ADMIN_ADDRESS\"]" \
+      --new-wasm-hash "$PREVIOUS_WASM_HASH" 2>&1)
+    log "Proposal output: $PROPOSAL_OUTPUT"
+  fi
 fi
 
 # ── Step 2: Monitor the delay ─────────────────────────────────
@@ -94,6 +149,7 @@ log "Step 2: Waiting for upgrade delay to elapse"
 log "   Check pending upgrade status with:"
 log "   soroban contract invoke --id $TARGET_CONTRACT_ID --source $ADMIN_IDENTITY --network $NETWORK -- get_pending_upgrade"
 log "   Execute only after executable_after has passed."
+log "   To resume after the delay, re-run this script with --resume."
 
 # ── Step 3: Execute the rollback ──────────────────────────────
 if [ "$DRY_RUN" = true ]; then
@@ -105,7 +161,7 @@ fi
 
 log "Step 3: Executing rollback upgrade"
 if [ "$DRY_RUN" = true ]; then
-  echo "[dry-run] soroban contract invoke --id $TARGET_CONTRACT_ID --source $ADMIN_IDENTITY --network $NETWORK -- execute_upgrade --admin-signers '["\"$ADMIN_ADDRESS\""]'"
+  echo "[dry-run] soroban contract invoke --id $TARGET_CONTRACT_ID --source $ADMIN_IDENTITY --network $NETWORK -- execute_upgrade --admin-signers '[\"$ADMIN_ADDRESS\"]'"
 else
   EXECUTE_OUTPUT=$(soroban contract invoke \
     --id "$TARGET_CONTRACT_ID" \

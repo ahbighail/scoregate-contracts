@@ -854,6 +854,12 @@ Contributions are welcome. ScoreGate is an open-source public good built for the
 <!-- handsoff-issue-376 -->
 - #376: Align Python model handling of unknown fields with JSON Schema
 
+<!-- handsoff-issue-540 -->
+- #540: Report quorum loss when every registered shard is administratively unhealthy
+
+<!-- handsoff-issue-552 -->
+- #552: Allocate rotation action IDs in the parent shell
+
 <!-- handsoff-issue-572 -->
 - #572: Record a snapshot input digest in replay evidence
 
