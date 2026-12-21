@@ -142,7 +142,7 @@ All events are tested to ensure:
 ### If you depend on Public API events:
 
 1. **Monitor schema versions** in event topics
-2. **Subscribe to upgrades** at https://github.com/Ledger-Lenz/scoregate-contract/releases
+2. **Subscribe to upgrades** at https://github.com/hartz0/scoregate-contracts/releases
 3. **Implement version-aware parsers** that can handle multiple event schema versions during transition periods
 4. **Test against backwards compatibility** before deploying off-chain changes
 

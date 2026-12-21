@@ -49,8 +49,8 @@ git push origin contract-v1.2.3
 ### What Happens Next
 
 1. GitHub Actions starts the **Contract Release** workflow
-2. You can monitor progress at: `https://github.com/Ledger-Lenz/scoregate-contract/actions`
-3. On success, a GitHub Release appears at: `https://github.com/Ledger-Lenz/scoregate-contract/releases`
+2. You can monitor progress at: `https://github.com/hartz0/scoregate-contracts/actions`
+3. On success, a GitHub Release appears at: `https://github.com/hartz0/scoregate-contracts/releases`
 
 ---
 
@@ -128,8 +128,8 @@ The release body also includes the **raw WASM SHA-256** (verified by the double-
 
 ```bash
 # 1. Download from the release page
-curl -LO https://github.com/Ledger-Lenz/scoregate-contract/releases/download/contract-v1.2.3/scoregate_score.optimized.wasm
-curl -LO https://github.com/Ledger-Lenz/scoregate-contract/releases/download/contract-v1.2.3/scoregate_score.optimized.wasm.sha256
+curl -LO https://github.com/hartz0/scoregate-contracts/releases/download/contract-v1.2.3/scoregate_score.optimized.wasm
+curl -LO https://github.com/hartz0/scoregate-contracts/releases/download/contract-v1.2.3/scoregate_score.optimized.wasm.sha256
 
 # 2. Verify SHA-256
 sha256sum --check scoregate_score.optimized.wasm.sha256
@@ -140,8 +140,8 @@ sha256sum --check scoregate_score.optimized.wasm.sha256
 
 ```bash
 # 1. Check out the exact tag
-git clone https://github.com/Ledger-Lenz/scoregate-contract.git
-cd scoregate-contract
+git clone https://github.com/hartz0/scoregate-contracts.git
+cd scoregate-contracts
 git checkout contract-v1.2.3
 
 # 2. Build with pinned toolchain (rust-toolchain.toml handles this)
@@ -265,8 +265,8 @@ The workflow requests minimal permissions:
 | Action | Command |
 |--------|---------|
 | Create release | `git tag contract-vX.Y.Z && git push origin contract-vX.Y.Z` |
-| Monitor workflow | `https://github.com/Ledger-Lenz/scoregate-contract/actions` |
-| View releases | `https://github.com/Ledger-Lenz/scoregate-contract/releases` |
+| Monitor workflow | `https://github.com/hartz0/scoregate-contracts/actions` |
+| View releases | `https://github.com/hartz0/scoregate-contracts/releases` |
 | Verify artifact | `sha256sum --check scoregate_score.optimized.wasm.sha256` |
 | Local reproducibility check | See `docs/reproducible-builds.md` |
 | Delete bad tag | `git tag -d contract-vX.Y.Z && git push origin :refs/tags/contract-vX.Y.Z` |
