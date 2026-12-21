@@ -178,6 +178,21 @@ enum Commands {
         /// Path to save the report.
         #[arg(short, long, default_value = "post-action-report.json")]
         output: PathBuf,
+        /// Path to a snapshot taken AFTER the action completed. When given,
+        /// `post_action_entry_count` and `checksum_verified` are populated
+        /// from real, checked data (the post-action snapshot's roots are
+        /// validated and its entry count is reconciled against the
+        /// pre-action baseline). Omitted, the report is an explicit
+        /// "template mode" report: both fields stay unset/false, and
+        /// `verification_notes` says so, rather than looking like a silent
+        /// unverified result.
+        #[arg(short = 'p', long)]
+        post_action_snapshot: Option<PathBuf>,
+        /// Optional export JSON (same format as `export`/`verify --export`)
+        /// to additionally cross-check the post-action snapshot's reported
+        /// entry count against an actual exported entry list.
+        #[arg(long)]
+        post_export: Option<PathBuf>,
     },
 }
 
@@ -209,8 +224,15 @@ fn main() -> Result<ExitCode> {
             }
         }
         Commands::Verify { snapshot, export } => cmd_verify(&snapshot, export.as_deref())?,
-        Commands::Report { snapshot, action, description, output } => {
-            cmd_report(&snapshot, &action, &description, &output)?
+        Commands::Report { snapshot, action, description, output, post_action_snapshot, post_export } => {
+            cmd_report(
+                &snapshot,
+                &action,
+                &description,
+                &output,
+                post_action_snapshot.as_deref(),
+                post_export.as_deref(),
+            )?
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -431,23 +453,115 @@ fn cmd_report(
     action: &str,
     description: &str,
     output: &PathBuf,
+    post_action_snapshot: Option<&Path>,
+    post_export: Option<&Path>,
 ) -> Result<()> {
     let snapshot: StateSnapshot = load_snapshot(snapshot_path)?;
     let now = chrono_now();
-
     let pre_action_entry_count = snapshot.entry_count;
+
+    let (post_action_entry_count, checksum_verified, verification_notes) =
+        match post_action_snapshot {
+            None => (
+                None,
+                false,
+                vec![
+                    "Template mode: no post-action snapshot was supplied, so this report only".to_string(),
+                    "records pre-action evidence. Run `compute_state_checksum` after the action".to_string(),
+                    "and re-run `report` with --post-action-snapshot <file> (and optionally".to_string(),
+                    "--post-export <file>) to populate post_action_entry_count and checksum_verified".to_string(),
+                    "from checked data instead of leaving them unset.".to_string(),
+                ],
+            ),
+            Some(post_path) => {
+                let post_path_buf = post_path.to_path_buf();
+                let post: StateSnapshot = load_snapshot(&post_path_buf)
+                    .context("Failed to load post-action snapshot")?;
+
+                // Same hex-root validity check `verify` applies to a single snapshot — a
+                // checksum can only be considered "verified" if its own roots are
+                // well-formed, not merely present.
+                let roots_valid = [&post.score_root, &post.config_root, &post.auth_root]
+                    .into_iter()
+                    .all(|r| r.len() == 64 && r.chars().all(|c| c.is_ascii_hexdigit()));
+
+                let mut notes = vec![format!(
+                    "Post-action snapshot loaded from {}.",
+                    post_path_buf.display()
+                )];
+                if roots_valid {
+                    notes.push(
+                        "Post-action snapshot roots are well-formed 64-char hex digests."
+                            .to_string(),
+                    );
+                } else {
+                    notes.push(
+                        "Post-action snapshot has malformed cryptographic roots — checksum NOT verified."
+                            .to_string(),
+                    );
+                }
+                notes.push(format!(
+                    "Entry count reconciled against baseline: pre-action {} -> post-action {} ({}).",
+                    pre_action_entry_count,
+                    post.entry_count,
+                    match post.entry_count.cmp(&pre_action_entry_count) {
+                        std::cmp::Ordering::Equal => "unchanged",
+                        std::cmp::Ordering::Greater => "increased",
+                        std::cmp::Ordering::Less => "decreased",
+                    }
+                ));
+
+                let mut verified = roots_valid;
+                if let Some(export_path) = post_export {
+                    match fs::read_to_string(export_path) {
+                        Ok(content) => match serde_json::from_str::<Vec<ExportableScoreEntry>>(&content)
+                        {
+                            Ok(entries) => {
+                                if entries.len() as u32 == post.entry_count {
+                                    notes.push(format!(
+                                        "Post-action export entry count ({}) matches the post-action snapshot.",
+                                        entries.len()
+                                    ));
+                                } else {
+                                    verified = false;
+                                    notes.push(format!(
+                                        "Post-action export entry count mismatch: export has {} entries, snapshot reports {} — checksum NOT verified.",
+                                        entries.len(),
+                                        post.entry_count
+                                    ));
+                                }
+                            }
+                            Err(_) => {
+                                verified = false;
+                                notes.push(
+                                    "Post-action export is not a valid JSON array of ExportableScoreEntry — checksum NOT verified."
+                                        .to_string(),
+                                );
+                            }
+                        },
+                        Err(_) => {
+                            verified = false;
+                            notes.push(format!(
+                                "Failed to read post-action export at {} — checksum NOT verified.",
+                                export_path.display()
+                            ));
+                        }
+                    }
+                }
+
+                (Some(post.entry_count), verified, notes)
+            }
+        };
+
     let report = PostActionReport {
         snapshot,
         action_type: action.to_string(),
         action_timestamp: now,
         action_description: description.to_string(),
         pre_action_entry_count,
-        post_action_entry_count: None,
-        checksum_verified: false,
-        verification_notes: vec![
-            "Pre-action snapshot recorded. Run `compute_state_checksum` after".to_string(),
-            "the action and reconcile the two snapshots to confirm consistency.".to_string(),
-        ],
+        post_action_entry_count,
+        checksum_verified,
+        verification_notes,
     };
 
     let json = serde_json::to_string_pretty(&report)?;
@@ -568,7 +682,7 @@ mod tests {
         let snap_path = write_snapshot(&dir, "snap.json", &snapshot);
         let report_path = dir.join("report.json");
 
-        cmd_report(&snap_path, "upgrade", "Contract upgrade to v2", &report_path)
+        cmd_report(&snap_path, "upgrade", "Contract upgrade to v2", &report_path, None, None)
             .expect("cmd_report should succeed");
 
         let report_content = fs::read_to_string(&report_path).unwrap();
@@ -578,6 +692,72 @@ mod tests {
         assert_eq!(report.snapshot.entry_count, 5000);
         assert_eq!(report.action_type, "upgrade");
         assert_eq!(report.action_description, "Contract upgrade to v2");
+        // Template mode (no post-action snapshot given): verification fields
+        // stay unset/false, but explicitly and intentionally so (issue #450).
+        assert_eq!(report.post_action_entry_count, None);
+        assert!(!report.checksum_verified);
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cmd_report_populates_verification_from_post_action_snapshot() {
+        let dir = std::env::temp_dir()
+            .join(format!("recovery_report_post_test_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let pre = StateSnapshot {
+            score_root: "a".repeat(64),
+            config_root: "b".repeat(64),
+            auth_root: "c".repeat(64),
+            entry_count: 5000,
+            ledger_seq: 100,
+            timestamp: 1700000000,
+        };
+        let post_good = StateSnapshot {
+            score_root: "a".repeat(64),
+            config_root: "b".repeat(64),
+            auth_root: "c".repeat(64),
+            entry_count: 5001,
+            ledger_seq: 101,
+            timestamp: 1700000100,
+        };
+
+        let pre_path = write_snapshot(&dir, "pre.json", &pre);
+        let post_path = write_snapshot(&dir, "post.json", &post_good);
+        let report_path = dir.join("report.json");
+
+        cmd_report(
+            &pre_path,
+            "restore",
+            "Restored from backup",
+            &report_path,
+            Some(&post_path),
+            None,
+        )
+        .expect("cmd_report should succeed");
+
+        let report: PostActionReport =
+            serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+        assert_eq!(report.post_action_entry_count, Some(5001));
+        assert!(report.checksum_verified);
+
+        // A post-action snapshot with a malformed root must NOT be reported as verified.
+        let post_bad = StateSnapshot { score_root: "not-hex".to_string(), ..post_good };
+        let bad_post_path = write_snapshot(&dir, "post-bad.json", &post_bad);
+        let bad_report_path = dir.join("bad-report.json");
+        cmd_report(
+            &pre_path,
+            "restore",
+            "Restored from backup",
+            &bad_report_path,
+            Some(&bad_post_path),
+            None,
+        )
+        .expect("cmd_report should succeed even when the post-action snapshot is malformed");
+        let bad_report: PostActionReport =
+            serde_json::from_str(&fs::read_to_string(&bad_report_path).unwrap()).unwrap();
+        assert!(!bad_report.checksum_verified);
 
         fs::remove_dir_all(&dir).ok();
     }
