@@ -19,6 +19,11 @@ never from the command line, and is never printed. The JSON on stdout is the val
     --self-test      check the preimage against the golden digest pinned in
                      contracts/scoregate-score/src/test_attestation_domain_compat.rs, and the
                      signer against a published RFC 6979 vector
+
+Address kinds: `--contract` must be a contract StrKey (version byte 2, `C...`). `--wallet` must be
+an address StrKey: an account StrKey (version byte 6, `G...`) or a muxed account StrKey (version
+byte 12, `M...`). Other StrKey kinds (seeds, pre-auth transactions, signed payloads, claimable
+balances, liquidity pools, contract data) are rejected.
 """
 import argparse
 import base64
@@ -43,6 +48,20 @@ NETWORK_PASSPHRASES = {
 }
 
 PREIMAGE_LEN = 211
+
+# Numeric input domains enforced before encoding the signed message.
+MAX_SCORE = 100
+MAX_U32 = 0xFFFFFFFF
+MAX_U64 = 0xFFFFFFFFFFFFFFFF
+
+# StrKey version bytes (see SEP-23).
+STRKEY_ACCOUNT = 6
+STRKEY_CONTRACT = 2
+STRKEY_MUXED_ACCOUNT = 12
+
+# Supported address kinds for each CLI argument.
+CONTRACT_ADDRESS_KINDS = (STRKEY_CONTRACT,)
+WALLET_ADDRESS_KINDS = (STRKEY_ACCOUNT, STRKEY_MUXED_ACCOUNT)
 
 
 def point_add(a, b):
@@ -126,8 +145,11 @@ def recover(digest, r, s, recovery_id):
     return q
 
 
-def strkey_payload(strkey):
-    """The 32-byte payload of a G... or C... StrKey (checksum verified)."""
+def strkey_payload(strkey, expected_kinds=None):
+    """The 32-byte payload of a StrKey (checksum and version byte verified).
+
+    When `expected_kinds` is given, the StrKey's version byte must be one of those kinds.
+    """
     raw = base64.b32decode(strkey + "=" * (-len(strkey) % 8))
     if len(strkey) != 56 or len(raw) != 35:
         raise ValueError("%r is not a 56-character StrKey address" % strkey)
@@ -138,6 +160,12 @@ def strkey_payload(strkey):
             crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
     if raw[-2:] != crc.to_bytes(2, "little"):
         raise ValueError("%r has a bad StrKey checksum" % strkey)
+    version = raw[0]
+    if expected_kinds is not None and version not in expected_kinds:
+        raise ValueError(
+            "%r has StrKey version byte %d, expected one of %s"
+            % (strkey, version, ", ".join(str(k) for k in expected_kinds))
+        )
     return raw[1:33]
 
 
@@ -226,8 +254,24 @@ def main():
     parser.add_argument("--ml", action="store_true")
     parser.add_argument("--print-pubkey", action="store_true")
     parser.add_argument("--self-test", action="store_true")
-    args = parser.parse_args()
+    return parser.parse_args(argv)
 
+
+def main(argv=None):
+    args = parse_args(argv)
+    if args.self_test:
+        self_test()
+        return
+    parser.add_argument("--network", choices=sorted(NETWORK_PASSPHRASES), default="testnet")
+    parser.add_argument("--benford", action="store_true")
+    parser.add_argument("--ml", action="store_true")
+    parser.add_argument("--print-pubkey", action="store_true")
+    parser.add_argument("--self-test", action="store_true")
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
     if args.self_test:
         self_test()
         return
@@ -238,15 +282,30 @@ def main():
         print(compress(point).hex())
         print((b"\x04" + point[0].to_bytes(32, "big") + point[1].to_bytes(32, "big")).hex())
         return
-
+    try:
+        contract_id = strkey_payload(args.contract, CONTRACT_ADDRESS_KINDS)
+        wallet_id = strkey_payload(args.wallet, WALLET_ADDRESS_KINDS)
+    except ValueError as exc:
+        sys.exit(str(exc))
+    network_id = hashlib.sha256(NETWORK
+    secret = load_secret()
+    if args.print_pubkey:
+        point = point_mul(secret, G)
+        print(compress(point).hex())
+        print((b"\x04" + point[0].to_bytes(32, "big") + point[1].to_bytes(32, "big")).hex())
+        return
     required = ["contract", "wallet", "pair", "score", "timestamp", "confidence",
                 "model_version", "contract_version"]
     missing = [name for name in required if getattr(args, name) is None]
     if missing:
         parser.error("missing required arguments: " + ", ".join("--" + m.replace("_", "-") for m in missing))
 
+    try:
+        contract_id = strkey_payload(args.contract, CONTRACT_ADDRESS_KINDS)
+        wallet_id = strkey_payload(args.wallet, WALLET_ADDRESS_KINDS)
+    except ValueError as exc:
+        sys.exit(str(exc))
     network_id = hashlib.sha256(NETWORK_PASSPHRASES[args.network].encode("ascii")).digest()
-    contract_id = strkey_payload(args.contract)
     buf = preimage(
         args.wallet, args.pair, args.score, args.benford, args.ml, args.timestamp,
         args.confidence, args.model_version, args.contract, network_id, contract_id,
@@ -254,7 +313,7 @@ def main():
     digest = hashlib.sha256(buf).digest()
     r, s, recovery_id = sign_prehash(secret, digest)
     signature = r.to_bytes(32, "big") + s.to_bytes(32, "big") + bytes([recovery_id])
-    print(json.dumps({
+    fixture = {
         "wallet": args.wallet,
         "pair": args.pair,
         "score": args.score,
@@ -264,6 +323,7 @@ def main():
         "confidence": args.confidence,
         "model_version": args.model_version,
         "contract": args.contract,
+        "network": args.network,
         "contract_version": args.contract_version,
         "nonce": args.nonce,
         "signature": signature.hex(),

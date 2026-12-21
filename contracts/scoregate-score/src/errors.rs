@@ -120,6 +120,10 @@ impl Error {
     pub const InvalidParameterKey: Error = Error::InvalidThreshold;
     pub const InvalidParameterValue: Error = Error::InvalidScore;
     pub const InvalidParameterTimeLock: Error = Error::InvalidUpgradeDelay;
+    /// Returned when a parameter preview cannot be represented losslessly in
+    /// the legacy wire encoding (e.g. a decay ratio component above u32::MAX).
+    /// Reused discriminant: the enum is already at the 50-variant XDR limit.
+    pub const ParameterPreviewNotRepresentable: Error = Error::InvalidScore;
 
     pub const EpochClosed: Error = Error::ContractPaused;
     pub const EpochAlreadyClosed: Error = Error::ContractPaused;
@@ -158,20 +162,6 @@ impl Error {
     /// Returned when trying to set more mandatory reviewers than MAX_MANDATORY_REVIEWERS (10).
     pub const MaxReviewersExceeded: Error = Error::ServiceSetFull;
     /// Returned when trying to add a duplicate mandatory reviewer address.
-    pub const ReviewerAlreadyExists: Error = Error::SignerAlreadyInSet;
-    /// Returned when a reviewer to be removed is not in the set.
-    pub const ReviewerNotFound: Error = Error::SignerNotInSet;
-    /// Returned when a governance proposal is executed without all mandatory reviewer approvals.
-    pub const MissingMandatoryReviewerApprovals: Error = Error::InsufficientSigners;
+    pub const Reviewer
 
-    // ── Administrative capability partitioning (issue #695) ────────────────
-    /// Returned by `set_policy_approval` when called with
-    /// `Policy::DataDeletion`, which is configured via
-    /// `set_deletion_approval_policy` instead.
-    pub const InvalidPolicy: Error = Error::InvalidThreshold;
-
-    // ── Contagion propagation bounds (Issue #55) ────────────────────────────
-    /// Returned by `propagate_contagion` when `boost` exceeds
-    /// `constants::MAX_CONTAGION_BOOST`.
-    pub const InvalidContagionBoost: Error = Error::InvalidThreshold;
-}
+/* … truncated 925 chars — edit only what you need near the top … */
