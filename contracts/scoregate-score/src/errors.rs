@@ -91,7 +91,16 @@ impl Error {
     pub const ModelVersionDeprecated: Error = Error::Unauthorized;
     pub const ModelVersionAlreadyDeprecated: Error = Error::AlreadyInitialized;
     pub const ModelVersionAlreadyRegistered: Error = Error::SignerAlreadyInSet;
-    pub const ModelVersionRegistryFull: Error = Error::ServiceSetFull;
+    /// Returned by `register_model_version` when the model registry has
+    /// reached `MAX_MODEL_VERSIONS`. Identifies the exhausted resource as the
+    /// model registry rather than the service signer set, so operators do not
+    /// try to free capacity by changing signer membership (which cannot help).
+    /// To handle it, deprecate or remove unused model versions before
+    /// registering new ones. Reused discriminant: the enum is already at the
+    /// 50-variant XDR limit, so published discriminants are unchanged.
+    pub const ModelRegistryFull: Error = Error::ServiceSetFull;
+    /// Backwards-compatible alias for [`Error::ModelRegistryFull`].
+    pub const ModelVersionRegistryFull: Error = Error::ModelRegistryFull;
     pub const ModelVersionNotReady: Error = Error::UpgradeNotReady;
     pub const ModelVersionAlreadyProposed: Error = Error::UpgradeAlreadyPending;
     pub const ModelVersionNotProposed: Error = Error::NoPendingUpgrade;

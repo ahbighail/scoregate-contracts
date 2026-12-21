@@ -14517,6 +14517,41 @@ impl ScoreGateScoreContract {
     ) -> Option<types::AlertAckRecord> {
         storage::get_alert_acknowledgement(&env, &alert_type)
     }
+
+    /// Register a new model version in the model registry.  Admin only.
+    ///
+    /// # Errors
+    /// - [`Error::NotInitialized`] if the contract has no admin yet.
+    /// - [`Error::ModelRegistryFull`] when the registry already holds
+    ///   `MAX_MODEL_VERSIONS` entries.  This identifies the exhausted
+    ///   resource as the model registry — freeing service signer capacity
+    ///   will not help; operators must retire an existing model version
+    ///   instead.
+    pub fn register_model_version(
+        env: Env,
+        admin_signers: Vec<Address>,
+        model_id: Symbol,
+        version: u32,
+        metadata_hash: BytesN<32>,
+    ) -> Result<(), Error> {
+        if !storage::has_admin(&env) {
+            return Err(Error::NotInitialized);
+        }
+        Self::require_admin_auth(&env, &admin_signers)?;
+
+        let mut versions = storage::get_model_versions(&env);
+        if versions.len() >= constants::MAX_MODEL_VERSIONS {
+            return Err(Error::ModelRegistryFull);
+        }
+        versions.push_back(types::ModelVersionStats {
+            model_id,
+            version,
+            metadata_hash,
+            registered_at: env.ledger().timestamp(),
+        });
+        storage::set_model_versions(&env, &versions);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
