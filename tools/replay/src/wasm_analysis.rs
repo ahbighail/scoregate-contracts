@@ -291,6 +291,15 @@ pub fn compare_binaries(
         }
     }
 
+    // Sort regressions by severity (most severe first), then byte increase (largest first),
+    // then module name for deterministic ordering of equally ranked regressions.
+    regressions.sort_by(|a, b| {
+        b.severity
+            .cmp(&a.severity)
+            .then_with(|| b.increase_bytes.cmp(&a.increase_bytes))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
     let requires_review = regressions
         .iter()
         .any(|r| r.severity >= RegressionSeverity::Moderate);
@@ -308,6 +317,40 @@ pub fn compare_binaries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn analysis_with_modules(modules: &[(&str, u64)]) -> WasmBinaryAnalysis {
+        let total: u64 = modules.iter().map(|(_, b)| *b).sum();
+        let mut analysis = WasmBinaryAnalysis::new(total);
+        for (name, bytes) in modules {
+            analysis.add_module(name, *bytes, SizeCategory::Core);
+        }
+        analysis
+    }
+
+    #[test]
+    fn equally_ranked_regressions_are_ordered_by_name() {
+        let previous = analysis_with_modules(&[("alpha", 100), ("beta", 100)]);
+        let current = analysis_with_modules(&[("alpha", 150), ("beta", 150)]);
+        let comparison = compare_binaries(previous, current);
+        let names: Vec<&str> = comparison.regressions.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["alpha", "beta"]);
+    }
+
+    #[test]
+    fn reversing_equally_ranked_modules_yields_same_order() {
+        let previous_a = analysis_with_modules(&[("alpha", 100), ("beta", 100)]);
+        let current_a = analysis_with_modules(&[("alpha", 150), ("beta", 150)]);
+        let comparison_a = compare_binaries(previous_a, current_a);
+
+        let previous_b = analysis_with_modules(&[("beta", 100), ("alpha", 100)]);
+        let current_b = analysis_with_modules(&[("beta", 150), ("alpha", 150)]);
+        let comparison_b = compare_binaries(previous_b, current_b);
+
+        let names_a: Vec<&str> = comparison_a.regressions.iter().map(|r| r.name.as_str()).collect();
+        let names_b: Vec<&str> = comparison_b.regressions.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names_a, names_b);
+        assert_eq!(names_a, vec!["alpha", "beta"]);
+    }
 
     #[test]
     fn compare_binaries_handles_values_around_i64_max() {
@@ -339,5 +382,6 @@ mod tests {
         let current = WasmBinaryAnalysis::new(400);
         let comparison = compare_binaries(previous, current).expect("decrease fits in i64");
         assert_eq!(comparison.total_difference_bytes, -600);
+    }
     }
 }
