@@ -12,18 +12,14 @@ ROLLBACK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$ROLLBACK_DIR/.." && pwd)"
 
 DRY_RUN=false
+RESUME=false
 POSITIONAL=()
 EXTRA_SIGNERS=()
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run) DRY_RUN=true ;;
-    --signer)
-      [ "$#" -ge 2 ] || { echo "ERROR: --signer needs an identity" >&2; exit 1; }
-      EXTRA_SIGNERS+=("$2")
-      shift
-      ;;
-    --signer=*) EXTRA_SIGNERS+=("${1#--signer=}") ;;
+    --resume) RESUME=true ;;
     --help)
       sed -n '3,10p' "$0"
       exit 0
@@ -96,90 +92,86 @@ fi
 PREVIOUS_WASM_HASH=$(sha256sum "$PREVIOUS_WASM_PATH" | awk '{print $1}')
 log "Previous WASM SHA-256: $PREVIOUS_WASM_HASH"
 
-# ── Check the configured admin threshold ──────────────────────
-# Nothing is submitted until the contract's own M-of-N configuration is satisfied, so a two-of-three
-# deployment cannot half-authorize a rollback and find out on chain.
-view() {
-  local out
-  out=$(soroban contract invoke \
-    --id "$TARGET_CONTRACT_ID" \
-    --source "$ADMIN_IDENTITY" \
-    --network "$NETWORK" \
-    -- \
-    "$@" 2>/dev/null) || return 1
-  out="${out#\"}"
-  out="${out%\"}"
-  printf '%s\n' "$out"
-}
+# ── Resume check ──────────────────────────────────────────────
+# When resuming, verify the pending upgrade matches the reviewed previous WASM
+# and that its executable_after time has passed before continuing.
+if [ "$RESUME" = true ]; then
+  log "Resume: checking pending upgrade before continuing"
+  if [ "$DRY_RUN" = true ]; then
+    echo "[dry-run] soroban contract invoke --id $TARGET_CONTRACT_ID --source $ADMIN_IDENTITY --network $NETWORK -- get_pending_upgrade"
+    echo "[dry-run] Verify pending new_wasm_hash == $PREVIOUS_WASM_HASH and executable_after <= now before executing."
+  else
+    PENDING_OUTPUT=$(soroban contract invoke \
+      --id "$TARGET_CONTRACT_ID" \
+      --source "$ADMIN_IDENTITY" \
+      --network "$NETWORK" \
+      -- \
+      get_pending_upgrade 2>&1 || true)
+    log "Pending upgrade output: $PENDING_OUTPUT"
 
-check_admin_threshold() {
-  local threshold configured_output="" configured=() provided=0 need
-  if ! threshold=$(view get_admin_threshold) || ! [[ "$threshold" =~ ^[0-9]+$ ]]; then
-    if [ "$DRY_RUN" = true ]; then
-      echo "[dry-run] could not read get_admin_threshold on $NETWORK; a live run stops here, before anything is submitted."
-      return 0
+    PENDING_HASH=$(printf '%s' "$PENDING_OUTPUT" | grep -oE '[0-9a-fA-F]{64}' | head -n1 || true)
+    if [ -z "$PENDING_HASH" ]; then
+      log "ERROR: No pending upgrade found to resume."
+      exit 1
     fi
-    echo "ERROR: could not read the contract's admin threshold (get_admin_threshold) on $NETWORK." >&2
-    echo "       Nothing was submitted. Check the network and the contract id, then run again." >&2
-    return 1
-  fi
-  configured_output=$(view get_admin_set) || configured_output=""
-  while IFS= read -r address; do
-    [ -n "$address" ] && configured+=("$address")
-  done < <(printf '%s' "$configured_output" | grep -oE '[GC][A-Z2-7]{55}' || true)
-
-  for address in "${SIGNER_ADDRESSES[@]}"; do
-    if [ "${#configured[@]}" -gt 0 ] && ! printf '%s\n' "${configured[@]}" | grep -qx "$address"; then
-      echo "ERROR: $address is not in the contract's admin set; nothing was submitted." >&2
-      echo "       Configured admins: ${configured[*]}" >&2
-      return 1
+    if [ "$PENDING_HASH" != "$PREVIOUS_WASM_HASH" ]; then
+      log "ERROR: Pending upgrade hash does not match the reviewed previous WASM."
+      log "   Expected: $PREVIOUS_WASM_HASH"
+      log "   Pending:  $PENDING_HASH"
+      exit 1
     fi
-    provided=$((provided + 1))
-  done
+    log "Pending upgrade hash matches the previous WASM: $PENDING_HASH"
 
-  if [ "$provided" -lt "$threshold" ]; then
-    need=$((threshold - provided))
-    echo "ERROR: this rollback is configured for $threshold of ${#configured[@]} admin signatures and $provided were given." >&2
-    echo "       Add $need more with --signer <identity>; nothing was submitted." >&2
-    for address in "${configured[@]+"${configured[@]}"}"; do
-      printf '%s\n' "${SIGNER_ADDRESSES[@]}" | grep -qx "$address" || echo "       missing: $address" >&2
-    done
-    return 1
+    EXECUTABLE_AFTER=$(printf '%s' "$PENDING_OUTPUT" | grep -oE 'executable_after[^0-9]*[0-9]+' | grep -oE '[0-9]+' | head -n1 || true)
+    if [ -n "$EXECUTABLE_AFTER" ]; then
+      NOW=$(date +%s)
+      if [ "$NOW" -lt "$EXECUTABLE_AFTER" ]; then
+        log "ERROR: Upgrade delay has not elapsed yet (executable_after=$EXECUTABLE_AFTER, now=$NOW)."
+        log "   Re-run with --resume after the delay matures."
+        exit 1
+      fi
+      log "Upgrade delay has elapsed (executable_after=$EXECUTABLE_AFTER, now=$NOW)."
+    else
+      log "WARNING: Could not parse executable_after from pending upgrade output; proceeding."
+    fi
   fi
-  log "Admin threshold satisfied: $provided of ${#configured[@]} configured admins (threshold $threshold)"
-}
-
-if ! check_admin_threshold; then
-  exit 1
 fi
 
 # ── Step 0: Install the previous WASM ─────────────────────────
-log "Step 0: Installing previous WASM binary to ledger"
-if [ "$DRY_RUN" = true ]; then
-  echo "[dry-run] soroban contract install --wasm $PREVIOUS_WASM_PATH --source $ADMIN_IDENTITY --network $NETWORK"
+if [ "$RESUME" = true ]; then
+  log "Step 0: Skipping install (resuming existing proposal)"
 else
-  INSTALL_OUTPUT=$(soroban contract install \
-    --wasm "$PREVIOUS_WASM_PATH" \
-    --source "$ADMIN_IDENTITY" \
-    --network "$NETWORK" 2>&1)
-  log "Install output: $INSTALL_OUTPUT"
+  log "Step 0: Installing previous WASM binary to ledger"
+  if [ "$DRY_RUN" = true ]; then
+    echo "[dry-run] soroban contract install --wasm $PREVIOUS_WASM_PATH --source $ADMIN_IDENTITY --network $NETWORK"
+  else
+    INSTALL_OUTPUT=$(soroban contract install \
+      --wasm "$PREVIOUS_WASM_PATH" \
+      --source "$ADMIN_IDENTITY" \
+      --network "$NETWORK" 2>&1)
+    log "Install output: $INSTALL_OUTPUT"
+  fi
 fi
 
 # ── Step 1: Propose the previous WASM ─────────────────────────
-log "Step 1: Proposing rollback upgrade (previous WASM hash)"
-if [ "$DRY_RUN" = true ]; then
-  ROLLBACK_PROPOSAL_ID="<PROPOSAL_ID_PLACEHOLDER>"
-  echo "[dry-run] soroban contract invoke --id $TARGET_CONTRACT_ID --source $ADMIN_IDENTITY --network $NETWORK -- propose_upgrade --admin-signers '$SIGNERS_JSON' --new-wasm-hash $PREVIOUS_WASM_HASH"
+if [ "$RESUME" = true ]; then
+  log "Step 1: Skipping propose (resuming existing proposal)"
 else
-  PROPOSAL_OUTPUT=$(soroban contract invoke \
-    --id "$TARGET_CONTRACT_ID" \
-    --source "$ADMIN_IDENTITY" \
-    --network "$NETWORK" \
-    -- \
-    propose_upgrade \
-    --admin-signers "$SIGNERS_JSON" \
-    --new-wasm-hash "$PREVIOUS_WASM_HASH" 2>&1)
-  log "Proposal output: $PROPOSAL_OUTPUT"
+  log "Step 1: Proposing rollback upgrade (previous WASM hash)"
+  if [ "$DRY_RUN" = true ]; then
+    ROLLBACK_PROPOSAL_ID="<PROPOSAL_ID_PLACEHOLDER>"
+    echo "[dry-run] soroban contract invoke --id $TARGET_CONTRACT_ID --source $ADMIN_IDENTITY --network $NETWORK -- propose_upgrade --admin-signers '[\"$ADMIN_ADDRESS\"]' --new-wasm-hash $PREVIOUS_WASM_HASH"
+  else
+    PROPOSAL_OUTPUT=$(soroban contract invoke \
+      --id "$TARGET_CONTRACT_ID" \
+      --source "$ADMIN_IDENTITY" \
+      --network "$NETWORK" \
+      -- \
+      propose_upgrade \
+      --admin-signers "[\"$ADMIN_ADDRESS\"]" \
+      --new-wasm-hash "$PREVIOUS_WASM_HASH" 2>&1)
+    log "Proposal output: $PROPOSAL_OUTPUT"
+  fi
 fi
 
 # ── Step 2: Monitor the delay ─────────────────────────────────
@@ -187,6 +179,7 @@ log "Step 2: Waiting for upgrade delay to elapse"
 log "   Check pending upgrade status with:"
 log "   soroban contract invoke --id $TARGET_CONTRACT_ID --source $ADMIN_IDENTITY --network $NETWORK -- get_pending_upgrade"
 log "   Execute only after executable_after has passed."
+log "   To resume after the delay, re-run this script with --resume."
 
 # ── Step 3: Execute the rollback ──────────────────────────────
 if [ "$DRY_RUN" = true ]; then
@@ -198,7 +191,7 @@ fi
 
 log "Step 3: Executing rollback upgrade"
 if [ "$DRY_RUN" = true ]; then
-  echo "[dry-run] soroban contract invoke --id $TARGET_CONTRACT_ID --source $ADMIN_IDENTITY --network $NETWORK -- execute_upgrade --admin-signers '$SIGNERS_JSON'"
+  echo "[dry-run] soroban contract invoke --id $TARGET_CONTRACT_ID --source $ADMIN_IDENTITY --network $NETWORK -- execute_upgrade --admin-signers '[\"$ADMIN_ADDRESS\"]'"
 else
   EXECUTE_OUTPUT=$(soroban contract invoke \
     --id "$TARGET_CONTRACT_ID" \

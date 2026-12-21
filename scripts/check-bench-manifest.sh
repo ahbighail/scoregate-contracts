@@ -7,15 +7,21 @@
 # Criterion groups. The reverse is checked too: every entry needs its source file.
 set -euo pipefail
 
-CRATE_DIR="contracts/scoregate-score"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+CRATE_DIR="${REPO_ROOT}/contracts/scoregate-score"
 MANIFEST="${CRATE_DIR}/Cargo.toml"
 STATUS=0
 
 # Names of the Criterion benchmarks, from the sources.
-mapfile -t SOURCES < <(grep -l 'criterion_main!' "${CRATE_DIR}"/benches/*.rs | xargs -n1 basename | sed 's/\.rs$//' | sort)
+if ! SOURCES_RAW="$(grep -l 'criterion_main!' "${CRATE_DIR}"/benches/*.rs | xargs -n1 basename | sed 's/\.rs$//' | sort)"; then
+  echo "failed to discover Criterion benchmark sources under ${CRATE_DIR}/benches" >&2
+  exit 1
+fi
+mapfile -t SOURCES <<< "${SOURCES_RAW}"
 
 # Names of the [[bench]] entries that disable the default harness.
-mapfile -t DECLARED < <(
+if ! DECLARED_RAW="$(
   awk '
     /^\[\[bench\]\]/ { if (name != "" && harness == "false") print name; name = ""; harness = ""; in_bench = 1; next }
     /^\[/            { if (name != "" && harness == "false") print name; name = ""; harness = ""; in_bench = 0 }
@@ -23,7 +29,21 @@ mapfile -t DECLARED < <(
     in_bench && /^harness[[:space:]]*=/ { gsub(/[[:space:]]/, ""); sub(/^harness=/, ""); harness = $0 }
     END { if (name != "" && harness == "false") print name }
   ' "${MANIFEST}" | tr -d '\r' | sort
-)
+)"; then
+  echo "failed to discover [[bench]] entries from ${MANIFEST}" >&2
+  exit 1
+fi
+mapfile -t DECLARED <<< "${DECLARED_RAW}"
+
+if [[ "${#SOURCES[@]}" -eq 0 || -z "${SOURCES[0]}" ]]; then
+  echo "discovered zero Criterion benchmark sources under ${CRATE_DIR}/benches; refusing to report success" >&2
+  exit 1
+fi
+
+if [[ "${#DECLARED[@]}" -eq 0 || -z "${DECLARED[0]}" ]]; then
+  echo "discovered zero [[bench]] entries with harness = false in ${MANIFEST}; refusing to report success" >&2
+  exit 1
+fi
 
 for name in "${SOURCES[@]}"; do
   if ! printf '%s\n' "${DECLARED[@]}" | grep -Fxq "${name}"; then

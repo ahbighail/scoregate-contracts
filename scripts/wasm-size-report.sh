@@ -71,9 +71,16 @@ generate_report() {
 }
 
 if [[ -n "$OUTPUT" ]]; then
+  TMPFILE="$(dirname "$OUTPUT")/.wasm-size-report-$$.tmp"
   mkdir -p "$(dirname "$OUTPUT")"
-  generate_report > "$OUTPUT"
-  echo "WASM size report written to: $OUTPUT"
+  if generate_report > "$TMPFILE"; then
+    mv "$TMPFILE" "$OUTPUT"
+    echo "WASM size report written to: $OUTPUT"
+  else
+    rm -f "$TMPFILE"
+    echo "Error: report generation failed; previous report at $OUTPUT was not modified" >&2
+    exit 1
+  fi
 else
   generate_report
 fi

@@ -22,8 +22,7 @@ use schema_gen::{
     native_aggregate_risk_score_struct, native_batch_attestation_struct,
     native_risk_score_struct, native_score_submission_struct,
     struct_to_json_schema, struct_to_python, struct_to_typescript,
-    wasm_aggregate_risk_score_struct, wasm_batch_attestation_struct,
-    wasm_risk_score_struct, wasm_score_submission_struct,
+    wasm_all_root_structs,
     AGGREGATE_RISK_SCORE_NAME, AGGREGATE_RISK_SCORE_PYTHON_FILE,
     AGGREGATE_RISK_SCORE_SCHEMA_FILE, AGGREGATE_RISK_SCORE_TYPESCRIPT_FILE,
     BATCH_ATTESTATION_NAME, BATCH_ATTESTATION_PYTHON_FILE,
@@ -71,12 +70,14 @@ fn main() -> Result<()> {
         Some(path) => {
             let bytes =
                 std::fs::read(path).with_context(|| format!("reading contract WASM {path}"))?;
+            let (risk_score, aggregate, submission, attestation) =
+                wasm_all_root_structs(&bytes)?;
             (
                 format!("contract WASM `{path}` (contractspecv0)"),
-                wasm_risk_score_struct(&bytes)?,
-                wasm_aggregate_risk_score_struct(&bytes)?,
-                wasm_score_submission_struct(&bytes)?,
-                wasm_batch_attestation_struct(&bytes)?,
+                risk_score,
+                aggregate,
+                submission,
+                attestation,
             )
         }
         None => (
@@ -273,6 +274,27 @@ fn referenced_udt_name(type_: &soroban_sdk::xdr::ScSpecTypeDef) -> Option<String
     }
 }
 
+/// Compare `contents` against the file at `path` (check mode) or write it
+/// when it differs (regeneration mode); returns whether the file was or would
+/// be changed.
+fn sync_artifact(path: &Path, contents: &str, check: bool) -> Result<bool> {
+    match std::fs::read_to_string(path) {
+        Ok(existing) if existing == contents => Ok(false),
+        Ok(_) => {
+            if !check {
+                std::fs::write(path, contents)?;
+            }
+            Ok(true)
+        }
+        Err(_) => {
+            if !check {
+                std::fs::write(path, contents)?;
+            }
+            Ok(true)
+        }
+    }
+}
+
 /// Write `contents` to `path` only when it differs; returns whether anything
 /// was written. Used both for regeneration and for CI-style drift detection.
 fn write_if_changed(path: &Path, contents: &str) -> Result<bool> {
@@ -287,7 +309,31 @@ fn write_if_changed(path: &Path, contents: &str) -> Result<bool> {
             Ok(true)
         }
     }
-    Ok(true)
+}
+
+/// In check mode: return true (changed) if the file differs from `contents`
+/// without writing.  In regeneration mode: delegate to `write_if_changed`.
+fn sync_artifact(path: &Path, contents: &str, check: bool) -> Result<bool> {
+    if check {
+        match std::fs::read_to_string(path) {
+            Ok(existing) => Ok(existing != contents),
+            Err(_) => Ok(true),
+        }
+    } else {
+        write_if_changed(path, contents)
+    }
+}
+
+fn print_usage() {
+    println!(
+        "schema-gen — generate cross-repo bindings from the Soroban contract-spec\n\n\
+         Emits JSON Schema, TypeScript, and Python (Pydantic) artifacts for:\n\
+         - RiskScore\n\
+         - AggregateRiskScore  (issue #274)\n\
+         - ScoreSubmission     (issue #274)\n\
+         - BatchAttestation    (issue #274)\n\n\
+         USAGE:\n    schema-gen [OPTIONS]\n\n\
+         OPTIONS:\n    --wasm <path>   Read specs from a built/deployed contract W
 }
 
 fn print_usage() {

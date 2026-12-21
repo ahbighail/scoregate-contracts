@@ -9,8 +9,12 @@
 //! and 500 scored wallets) as a regression guard, to lock in that reading
 //! the histogram stays flat as the scored population grows rather than
 //! silently becoming an O(population) scan.
+//!
+//! Fixture construction (`Env::default()`, `setup()`, and score population)
+//! occurs in the `iter_batched` setup closure and is excluded from Criterion's
+//! elapsed-time measurement. Only the `get_score_histogram` call is timed.
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{black_box, criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion};
 use scoregate_score::{ScoreGateScoreContract, ScoreGateScoreContractClient};
 use soroban_sdk::{
     testutils::{Address as _, Ledger as _},
@@ -32,18 +36,15 @@ fn setup(env: &Env) -> (ScoreGateScoreContractClient<'_>, Symbol) {
     (client, asset_pair)
 }
 
-fn histogram_cost(
-    env: &Env,
-    client: &ScoreGateScoreContractClient,
-    asset_pair: &Symbol,
-    population: u32,
-) -> (u64, u64) {
+fn prepare_fixture(env: &Env, population: u32) -> (ScoreGateScoreContractClient<'_>, Symbol) {
+    let (client, asset_pair) = setup(env);
+
     for i in 0..population {
         let wallet = Address::generate(env);
         client.submit_score(
             &Vec::new(env),
             &wallet,
-            asset_pair,
+            &asset_pair,
             &(30 + (i % 70)),
             &false,
             &false,
@@ -56,9 +57,8 @@ fn histogram_cost(
 
     env.budget().reset_unlimited();
     env.budget().reset_tracker();
-    black_box(client.get_score_histogram());
 
-    (env.budget().cpu_instruction_cost(), env.budget().memory_bytes_cost())
+    (client, asset_pair)
 }
 
 fn bench_get_score_histogram(c: &mut Criterion) {
@@ -70,11 +70,21 @@ fn bench_get_score_histogram(c: &mut Criterion) {
             BenchmarkId::new("population", population),
             &population,
             |b, &population| {
-                b.iter(|| {
-                    let env = Env::default();
-                    let (client, asset_pair) = setup(&env);
-                    black_box(histogram_cost(&env, &client, &asset_pair, population))
-                });
+                b.iter_batched(
+                    || {
+                        let env = Env::default();
+                        let (client, asset_pair) = prepare_fixture(&env, population);
+                        (env, client, asset_pair)
+                    },
+                    |(env, client, asset_pair)| {
+                        black_box(client.get_score_histogram());
+                        (
+                            env.budget().cpu_instruction_cost(),
+                            env.budget().memory_bytes_cost(),
+                        )
+                    },
+                    BatchSize::SmallInput,
+                );
             },
         );
     }
