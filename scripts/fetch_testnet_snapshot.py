@@ -48,6 +48,21 @@ DEFAULT_MAX_PAGES = 1000
 DEFAULT_MAX_RECORDS = 100000
 DEFAULT_MAX_BYTES = 256 * 1024 * 1024
 
+# Score-event adapter identifiers (issue #608).
+# ScoreGate score-submission events (`score_submitted` in
+# contracts/scoregate-score/src/events.rs) carry the event name 'score' as
+# topic[0], a u32 schema version as topic[1], the wallet address as topic[2],
+# and the asset pair symbol as topic[3].
+SCORE_EVENT_NAME = "score"
+SUPPORTED_SCORE_EVENT_VERSIONS = frozenset({1})
+SCORE_EVENT_TOPIC_COUNT = 4
+
+# Documented skip reasons returned by decode_score_event when an event is not
+# a supported score-submission event.
+SKIP_NOT_SCORE_EVENT = "not a score event"
+SKIP_UNSUPPORTED_VERSION = "unsupported score event version"
+SKIP_MALFORMED = "malformed score event"
+
 
 class ExportTruncated(Exception):
     """Raised when a configured page/record/byte ceiling is reached."""
@@ -135,8 +150,22 @@ def fetch_events(rpc_url, contract_id, start_ledger, limit=100,
             print(f"RPC Response Error: {res['error']}", file=sys.stderr)
             sys.exit(1)
 
-        result = res.get("result", {})
-        page_events = result.get("events", [])
+        if "result" not in res:
+            print(
+                f"RPC Error: malformed response: missing 'result' field: {res}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+        result = res["result"]
+        if "events" not in result:
+            print(
+                f"RPC Error: malformed response: missing 'events' field in result: {result}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+        page_events = result["events"]
         if not page_events:
             break
 
@@ -218,125 +247,4 @@ def decode_score_event(event):
     if not wallet or not asset_pair:
         return None, SKIP_MALFORMED
 
-    # trades is None: score events don't carry raw trade data; tools/replay
-    # derives its score from the trades field (falling back to default_score
-    # when None), so omitting it is correct for snapshot replay purposes.
-    return {
-        "wallet": wallet,
-        "asset_pair": asset_pair,
-        "trades": None,
-    }, None
-
-
-def convert_event_to_snapshot_entry(event):
-    """Convert a raw Soroban RPC event to a replay-compatible SnapshotEntry.
-
-    Returns a SnapshotEntry-compatible dict (wallet, asset_pair, trades) that
-    tools/replay can deserialise directly, or None if the event is not a
-    supported score-submission event (see decode_score_event).
-    """
-    entry, _ = decode_score_event(event)
-    return entry
-
-
-def write_snapshot_atomic(output_path, events, output_format):
-    """Write events to ``output_path`` atomically.
-
-    Records are streamed to a temporary sibling file. The final output path is
-    only replaced (via os.replace) after every record has been converted and
-    written and the temporary file has been closed successfully. On any
-    conversion or write error the temporary file is removed and the previous
-    export (if any) is left untouched.
-    """
-    output_dir = os.path.dirname(os.path.abspath(output_path))
-    fd, tmp_path = tempfile.mkstemp(
-        prefix=os.path.basename(output_path) + ".",
-        suffix=".tmp",
-        dir=output_dir,
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            for event in events:
-                if output_format == "replay":
-                    record = convert_event_to_snapshot_entry(event)
-                    if record is None:
-                        continue
-                else:
-                    record = event
-                f.write(json.dumps(record) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, output_path)
-    except BaseException:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
-
-
-def main():
-    parser = argparse.ArgumentParser(
-        description="Export Soroban RPC events to NDJSON snapshot format."
-    )
-    parser.add_argument("--rpc-url", default=DEFAULT_RPC_URL,
-                        help="Soroban RPC endpoint URL")
-    parser.add_argument("--contract-id",
-                        help="Target Soroban contract ID (optional)")
-    parser.add_argument("--start-ledger", type=int, default=4324800,
-                        help="Start ledger number")
-    parser.add_argument("--output", default="testnet_snapshot.ndjson",
-                        help="Output NDJSON file path")
-    parser.add_argument(
-        "--format",
-        choices=["raw", "replay"],
-        default="replay",
-        help=(
-            "Output format: 'raw' emits raw RPC event records; "
-            "'replay' (default) converts events to SnapshotEntry format "
-            "that tools/replay can ingest without deserialization errors."
-        ),
-    )
-    parser.add_argument("--request-timeout", type=float,
-                        default=DEFAULT_REQUEST_TIMEOUT,
-                        help="Per-request deadline in seconds")
-    parser.add_argument("--max-pages", type=int, default=DEFAULT_MAX_PAGES,
-                        help="Maximum number of RPC pages to fetch")
-    parser.add_argument("--max-records", type=int, default=DEFAULT_MAX_RECORDS,
-                        help="Maximum number of records to collect")
-    parser.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES,
-                        help="Maximum total response bytes to collect")
-    args = parser.parse_args()
-
-    print(f"Fetching events from {args.rpc_url}...", file=sys.stderr)
-    events, truncated_reason = fetch_events(
-        args.rpc_url,
-        args.contract_id,
-        args.start_ledger,
-        request_timeout=args.request_timeout,
-        max_pages=args.max_pages,
-        max_records=args.max_records,
-        max_bytes=args.max_bytes,
-    )
-
-    print(f"Fetched {len(events)} events.", file=sys.stderr)
-
-    try:
-        write_snapshot_atomic(args.output, events, args.format)
-    except Exception as e:
-        print(f"Export Error: {e}", file=sys.stderr)
-        sys.exit(1)
-
-    if truncated_reason:
-        print(
-            f"Export TRUNCATED: {truncated_reason}. "
-            f"Partial data written to {args.output}.",
-            file=sys.stderr,
-        )
-        sys.exit(2)
-
-    print(f"Snapshot written to {args.output}", file=sys.stderr)
-
-
-if __name__ == "__main__":
-    main()
+    # tr

@@ -1,3 +1,6 @@
+// The analysis modules are part of the library, so `cargo build` and `cargo test -p replay --lib`
+// compile them and run their tests. A syntax error in either file now fails the ordinary build.
+pub mod determinism;
 pub mod wasm_analysis;
 use anyhow::{anyhow, bail, Result};
 use scoregate_score::CONFIG_DRIFT_MANIFEST_FIELDS;
@@ -7,11 +10,6 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-
-// The analysis modules are part of the library, so `cargo build` and `cargo test -p replay --lib`
-// compile them and run their tests. A syntax error in either file now fails the ordinary build.
-pub mod determinism;
-pub mod wasm_analysis;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriftDiffEntry {
@@ -89,6 +87,29 @@ fn value_problem(field: &str, value: Option<&Value>, side: &str) -> Option<Drift
     })
 }
 
+/// Extract `value` as the unsigned integer it represents, whether written as a JSON number or a
+/// string of ASCII digits, without going through a lossy floating-point conversion. Returns `None`
+/// for anything else (including `paused`'s boolean), so callers fall back to direct equality there.
+fn as_canonical_u64(value: &Value) -> Option<u64> {
+    match value {
+        Value::Number(number) => number.as_u64(),
+        Value::String(text) => text.parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+/// Whether `left` and `right` represent the same manifest value, treating an unsigned integer
+/// written as a JSON number and the same value written as a digit string as identical (#503).
+fn values_match(left: &Value, right: &Value) -> bool {
+    if left == right {
+        return true;
+    }
+    match (as_canonical_u64(left), as_canonical_u64(right)) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    }
+}
+
 pub fn compare_config_manifests(approved: &Value, observed: &Value) -> Result<DriftReport> {
     let approved =
         approved.as_object().ok_or_else(|| anyhow!("approved manifest must be a JSON object"))?;
@@ -128,7 +149,7 @@ pub fn compare_config_manifests(approved: &Value, observed: &Value) -> Result<Dr
         diffs.extend(value_problem(field, actual, "observed"));
 
         match (expected, actual) {
-            (Some(left), Some(right)) if left != right => diffs.push(DriftDiffEntry {
+            (Some(left), Some(right)) if !values_match(left, right) => diffs.push(DriftDiffEntry {
                 field: (*field).into(),
                 status: "drift".into(),
                 expected: Some(left.clone()),
@@ -170,7 +191,77 @@ pub fn compare_config_manifests(approved: &Value, observed: &Value) -> Result<Dr
     Ok(DriftReport { status: status.into(), diffs })
 }
 
+/// Scans the raw JSON text for a key that appears more than once at the top
+/// level of the manifest object. `serde_json::Value` cannot represent this:
+/// its object map holds one value per key, so a naive parse silently keeps
+/// whichever occurrence came last while an operator reading the file could
+/// easily believe the first (or any) occurrence is the one in effect. Only
+/// the top level is checked because every `CONFIG_DRIFT_MANIFEST_FIELDS`
+/// entry is a flat scalar field; manifests have no nested objects.
+fn find_duplicate_top_level_key(raw: &str) -> Option<String> {
+    let mut depth: i32 = 0;
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut chars = raw.char_indices().peekable();
+
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '"' => {
+                let start = i + 1;
+                let mut end = start;
+                let mut escaped = false;
+                while let Some(&(j, cc)) = chars.peek() {
+                    if escaped {
+                        escaped = false;
+                        chars.next();
+                        end = j + cc.len_utf8();
+                        continue;
+                    }
+                    if cc == '\\' {
+                        escaped = true;
+                        chars.next();
+                        end = j + cc.len_utf8();
+                        continue;
+                    }
+                    if cc == '"' {
+                        chars.next();
+                        break;
+                    }
+                    chars.next();
+                    end = j + cc.len_utf8();
+                }
+
+                if depth == 1 {
+                    let mut lookahead = chars.clone();
+                    let mut is_key = false;
+                    while let Some(&(_, nc)) = lookahead.peek() {
+                        if nc.is_whitespace() {
+                            lookahead.next();
+                            continue;
+                        }
+                        is_key = nc == ':';
+                        break;
+                    }
+                    if is_key {
+                        let key = raw[start..end].replace("\\\"", "\"").replace("\\\\", "\\");
+                        if !seen.insert(key.clone()) {
+                            return Some(key);
+                        }
+                    }
+                }
+            }
+            '{' | '[' => depth += 1,
+            '}' | ']' => depth -= 1,
+            _ => {}
+        }
+    }
+
+    None
+}
+
 pub fn parse_manifest_json(raw: &str) -> Result<Value> {
+    if let Some(key) = find_duplicate_top_level_key(raw) {
+        bail!("manifest contains duplicate configuration key '{key}'");
+    }
     let value: Value = serde_json::from_str(raw)?;
     if !value.is_object() {
         bail!("manifest must be a JSON object");
@@ -250,5 +341,51 @@ mod tests {
         assert_eq!(report.diffs[0].status, "drift");
         assert_eq!(report.diffs[0].expected, Some(json!(2)));
         assert_eq!(report.diffs[0].observed, Some(json!(99)));
+    }
+
+    #[test]
+    fn parse_manifest_json_rejects_duplicate_top_level_key() {
+        let raw = r#"{"alpha": 1, "beta": 2, "alpha": 3}"#;
+        let err = parse_manifest_json(raw).unwrap_err();
+        assert!(err.to_string().contains("alpha"));
+    }
+
+    #[test]
+    fn parse_manifest_json_accepts_unique_keys() {
+        let raw = r#"{"alpha": 1, "beta": 2}"#;
+        let value = parse_manifest_json(raw).unwrap();
+        assert_eq!(value["alpha"], json!(1));
+        assert_eq!(value["beta"], json!(2));
+    }
+
+    #[test]
+    fn parse_manifest_json_ignores_nested_key_repetition() {
+        // A key name repeated inside a nested object/array is not a
+        // top-level ambiguity and must not be rejected.
+        let raw = r#"{"alpha": {"alpha": 1}, "beta": [{"alpha": 2}]}"#;
+        assert!(parse_manifest_json(raw).is_ok());
+    }
+
+    #[test]
+    fn digit_string_and_equal_json_number_do_not_drift() {
+        let approved = build_manifest(&[("alpha", json!("42")), ("beta", json!(2))]);
+        let observed = build_manifest(&[("alpha", json!(42)), ("beta", json!("2"))]);
+
+        let report = compare_config_manifests(&approved, &observed).unwrap();
+
+        assert_eq!(report.status, "ok");
+        assert!(report.diffs.is_empty());
+    }
+
+    #[test]
+    fn digit_string_and_different_json_number_still_drift() {
+        let approved = build_manifest(&[("alpha", json!("42"))]);
+        let observed = build_manifest(&[("alpha", json!(43))]);
+
+        let report = compare_config_manifests(&approved, &observed).unwrap();
+
+        assert_eq!(report.status, "drifted");
+        assert_eq!(report.diffs.len(), 1);
+        assert_eq!(report.diffs[0].status, "drift");
     }
 }

@@ -13,6 +13,16 @@ env:
   # Pin the exact stellar CLI version used for WASM optimization.
   # Must match EXPECTED_STELLAR_CLI_VERSION in deploy/manifests/mainnet.env.
   STELLAR_CLI_VERSION: "21.0.0"
+  # SHA-256 of stellar-cli-21.0.0-x86_64-unknown-linux-gnu.tar.gz, from the
+  # checksum published alongside that asset on the stellar-cli GitHub release
+  # page (https://github.com/stellar/stellar-cli/releases/tag/v21.0.0).
+  # TODO(maintainer): this placeholder was NOT fetched/verified over the
+  # network in this change and MUST be replaced with the real published
+  # digest before this check has any security value. Until it is, this step
+  # will fail closed (not silently pass) on every run, which is intentional:
+  # a failing check that forces a maintainer to supply the real digest is
+  # safer than a placeholder that looks verified but isn't.
+  STELLAR_CLI_SHA256: "0000000000000000000000000000000000000000000000000000000000000000"
 
 jobs:
   # ═══════════════════════════════════════════════════════════════════════════
@@ -45,8 +55,15 @@ jobs:
       # explicit and auditable.
       - name: Install Stellar CLI
         run: |
-          curl -sSL "https://github.com/stellar/stellar-cli/releases/download/v${STELLAR_CLI_VERSION}/stellar-cli-${STELLAR_CLI_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
-            | tar -xz -C /usr/local/bin stellar
+          ARCHIVE="stellar-cli-${STELLAR_CLI_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          curl -sSL -o "$ARCHIVE" \
+            "https://github.com/stellar/stellar-cli/releases/download/v${STELLAR_CLI_VERSION}/${ARCHIVE}"
+
+          echo "${STELLAR_CLI_SHA256}  ${ARCHIVE}" | sha256sum --check -
+          echo "OK: Stellar CLI archive matches the pinned SHA-256 digest."
+          echo "Verified Stellar CLI archive digest: ${STELLAR_CLI_SHA256}"
+
+          tar -xz -C /usr/local/bin -f "$ARCHIVE" stellar
           stellar --version
 
       # ── Build release WASM (raw, unoptimized) ─────────────────────────────────
@@ -197,26 +214,88 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    needs: [reproducibility-check]
+    needs: [build-and-sign, reproducibility-check]
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           ref: ${{ github.ref }}
       - name: Generate release notes
+        env:
+          TAG_NAME: ${{ github.ref_name }}
         run: |
+          # Issue #446: pull the CHANGELOG.md section for the tag actually being released, not
+          # whatever the file's first "## " heading happens to be (almost always "## [Unreleased]",
+          # which describes work not yet in this tag). CHANGELOG.md headings look like
+          # "## [3.0.0] - 2026-06-22" for a tag named "contract-v3.0.0", so strip the "contract-v"
+          # prefix to get the version and match on "## [<version>]".
+          VERSION="${TAG_NAME#contract-v}"
           NOTES=""
-          if [ -f CHANGELOG.md ]; then
-            NOTES=$(sed -n '/^## /,/^## /p' CHANGELOG.md | head -n -1 || true)
+          if [ -f CHANGELOG.md ] && [ -n "$VERSION" ] && [ "$VERSION" != "$TAG_NAME" ]; then
+            NOTES=$(awk -v heading="## [$VERSION]" '
+              index($0, heading) == 1 { found=1; next }
+              found && /^## / { exit }
+              found { print }
+            ' CHANGELOG.md)
           fi
           if [ -z "$NOTES" ]; then
-            PREV_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)
+            echo "No CHANGELOG.md section found for $TAG_NAME (expected a heading starting with \"## [$VERSION]\"); falling back to the commit range since the previous contract-v tag." >&2
+            # Only consider other contract-v* tags reachable from the commit *before* this tag, so
+            # an unrelated tag namespace (e.g. a future sdk-v*/app-v* prefix) and this tag itself
+            # can't be picked as "the previous tag". --sort=-v:refname puts the highest version
+            # first, so PREV_TAG is the true immediate predecessor, not just "some older tag".
+            PREV_TAG=$(git tag --list 'contract-v*' --merged "${TAG_NAME}^" --sort=-v:refname | head -n1)
             if [ -z "$PREV_TAG" ]; then
-              echo "First release; no previous tag found." >&2
+              echo "First contract-v release; no previous contract-v tag found." >&2
               NOTES="Initial release."
             else
-              NOTES=$(git log --pretty=format:'- %s' "${PREV_TAG}..HEAD" || true)
+              # Guard against more than one contract-v tag pointing at PREV_TAG's commit, which
+              # would make "the previous tag" ambiguous rather than a safe guess.
+              SAME_COMMIT_COUNT=$(git tag --list 'contract-v*' --points-at "$PREV_TAG" | wc -l)
+              if [ "$SAME_COMMIT_COUNT" -gt 1 ]; then
+                echo "::error::Ambiguous previous release: multiple contract-v tags point at the same commit as $PREV_TAG. Refusing to guess the commit range — add a CHANGELOG.md section for $TAG_NAME instead." >&2
+                exit 1
+              fi
+              NOTES=$(git log --pretty=format:'- %s' "${PREV_TAG}..${TAG_NAME}" || true)
+              if [ -z "$NOTES" ]; then
+                echo "::error::No commits found between $PREV_TAG and $TAG_NAME. Refusing to publish empty release notes." >&2
+                exit 1
+              fi
             fi
           fi
           echo "$NOTES" > release_notes.md
           cat release_notes.md
+
+      # ── Download the verified artifacts produced by build-and-sign ───────────
+      # These are the exact optimized WASM and SHA-256 manifest that
+      # reproducibility-check independently re-verified before this job was
+      # allowed to run.
+      - name: Download optimized WASM
+        uses: actions/download-artifact@v4
+        with:
+          name: scoregate-score-optimized-wasm
+          path: release-assets
+
+      - name: Download optimized WASM SHA-256 manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: scoregate-score-optimized-wasm-sha256
+          path: release-assets
+
+      - name: Record reproducibility-verified digest
+        run: |
+          echo "reproducibility-check independently verified SHA-256: ${{ needs.reproducibility-check.outputs.verified-sha256 }}" \
+            >> release_notes.md
+
+      # ── Create the GitHub Release and attach the verified build artifacts ────
+      # Fail-closed: if a release already exists for this tag, this errors
+      # rather than silently overwriting it.
+      - name: Create GitHub release with build artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" \
+            --title "${{ github.ref_name }}" \
+            --notes-file release_notes.md \
+            release-assets/scoregate_score.optimized.wasm \
+            release-assets/scoregate_score.optimized.wasm.sha256

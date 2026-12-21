@@ -30,12 +30,50 @@ ERRORS_PATHS=(
   "contracts/mock-lending/src/lib.rs"
 )
 
-# Extract "VariantName=discriminant" pairs from a file's contents on stdin.
-# Matches lines like `    Foo = 1,` inside a #[contracterror] enum.
+# Extract "EnumName::VariantName=discriminant" triples from a file's contents
+# on stdin, scoped to enums actually annotated `#[contracterror]`. A naive
+# whole-file grep for `identifier = decimal` also matches explicit
+# discriminants on unrelated enums in the same file (e.g. a #[contracttype]
+# status/config enum) and, worse, can mask a real removed/renumbered error
+# variant if some other enum happens to reuse the same name=value pair. By
+# tracking which `pub enum <Name> {` block followed a `#[contracterror]`
+# attribute and prefixing each extracted pair with that enum's name, the
+# comparison is scoped to each error enum's own identity.
 extract_discriminants() {
-  grep -Eo '^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=[[:space:]]*[0-9]+' \
-    | sed -E 's/^[[:space:]]*//; s/[[:space:]]*=[[:space:]]*/=/' \
-    | sort
+  awk '
+    /^[[:space:]]*#\[contracterror\][[:space:]]*$/ { pending = 1; next }
+    pending && /^[[:space:]]*pub enum[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*\{/ {
+      line = $0
+      sub(/^[[:space:]]*pub enum[[:space:]]+/, "", line)
+      sub(/[[:space:]]*\{.*$/, "", line)
+      enum_name = line
+      in_enum = 1
+      pending = 0
+      depth = 1
+      next
+    }
+    pending {
+      # Allow derive/repr attributes and doc comments between the
+      # #[contracterror] marker and the enum declaration; anything else
+      # means this was not actually followed by an enum, so give up.
+      if ($0 ~ /^[[:space:]]*#\[/ || $0 ~ /^[[:space:]]*\/\// || $0 ~ /^[[:space:]]*$/) { next }
+      pending = 0
+      next
+    }
+    in_enum {
+      opens = gsub(/\{/, "{")
+      closes = gsub(/\}/, "}")
+      depth += opens - closes
+      if (depth <= 0) { in_enum = 0; next }
+      if (match($0, /^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=[[:space:]]*[0-9]+/)) {
+        m = substr($0, RSTART, RLENGTH)
+        gsub(/^[[:space:]]*/, "", m)
+        gsub(/[[:space:]]*=[[:space:]]*/, "=", m)
+        print enum_name "::" m
+      }
+      next
+    }
+  ' | sort
 }
 
 status=0

@@ -138,6 +138,7 @@ write_report() {
   "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "network": "$NETWORK",
   "contract_id": "${CONTRACT_ID:-null}",
+  "deployed_wasm_hash": "${DEPLOYED_WASM_HASH:-null}",
   "overall_status": "$overall_status",
   "results": {
     "passed": $PASS,
@@ -175,12 +176,47 @@ log "Report directory: $REPORT_DIR"
 log ""
 
 log "Building contract WASM..."
-run cargo build --target wasm32-unknown-unknown --release -p scoregate-score 2>/dev/null || warn "Build skipped (cargo not available in dry-run)"
 WASM_PATH="target/wasm32-unknown-unknown/release/scoregate_score.wasm"
 OPT_WASM_PATH="target/wasm32-unknown-unknown/release/scoregate_score.optimized.wasm"
 
-if [ "$DRY_RUN" = false ] && [ -f "$WASM_PATH" ]; then
-  run soroban contract optimize --wasm "$WASM_PATH" 2>/dev/null || true
+# Clear any stale artifacts left over from a previous run before building, so a build or
+# optimize failure below leaves no file at these fixed paths — the deploy step can then only
+# ever pick up a WASM that was actually built/optimized successfully in this run, never a
+# stale one from before.
+rm -f "$WASM_PATH" "$OPT_WASM_PATH"
+
+if [ "$DRY_RUN" = true ]; then
+  echo "[dry-run] cargo build --target wasm32-unknown-unknown --release -p scoregate-score"
+else
+  if cargo build --target wasm32-unknown-unknown --release -p scoregate-score; then
+    pass "Contract WASM built"
+    record_action "$(next_test_id)" "build" "completed" "cargo build succeeded"
+  else
+    fail "Contract build failed"
+    record_action "$(next_test_id)" "build" "failed" "cargo build failed; aborting rehearsal to avoid deploying a stale WASM"
+    write_report
+    exit 1
+  fi
+fi
+
+if [ "$DRY_RUN" = true ]; then
+  echo "[dry-run] soroban contract optimize --wasm $WASM_PATH"
+else
+  if [ ! -f "$WASM_PATH" ]; then
+    fail "Optimizer skipped: $WASM_PATH not found after a successful build"
+    record_action "$(next_test_id)" "optimize" "failed" "$WASM_PATH missing after build"
+    write_report
+    exit 1
+  fi
+  if soroban contract optimize --wasm "$WASM_PATH"; then
+    pass "Contract WASM optimized"
+    record_action "$(next_test_id)" "optimize" "completed" "soroban contract optimize succeeded"
+  else
+    fail "WASM optimization failed"
+    record_action "$(next_test_id)" "optimize" "failed" "soroban contract optimize failed; aborting rehearsal to avoid deploying a stale optimized WASM"
+    write_report
+    exit 1
+  fi
 fi
 
 # ── Step 1: Deploy contract ──────────────────────────────────────────────────
@@ -208,6 +244,14 @@ else
   CONTRACT_ID="CAAAAA...REHEARSAL"
 fi
 log "Contract deployed: $CONTRACT_ID"
+
+if [ "$DRY_RUN" = false ] && [ -f "$OPT_WASM_PATH" ]; then
+  DEPLOYED_WASM_HASH=$(sha256sum "$OPT_WASM_PATH" | awk '{print $1}')
+  log "Deployed WASM hash: $DEPLOYED_WASM_HASH"
+  record_action "$(next_test_id)" "deploy" "completed" "Deployed contract_id=$CONTRACT_ID wasm_hash=$DEPLOYED_WASM_HASH"
+else
+  DEPLOYED_WASM_HASH="<dry-run>"
+fi
 
 ADMIN_ADDRESS=$(soroban keys address "$ADMIN_IDENTITY" 2>/dev/null || echo "<ADMIN>")
 SERVICE_ADDRESS="$ADMIN_ADDRESS"

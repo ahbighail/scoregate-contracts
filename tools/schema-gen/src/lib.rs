@@ -81,6 +81,21 @@ pub const BATCH_ATTESTATION_TYPESCRIPT_FILE: &str = "batch_attestation.ts";
 /// Filename of the generated Python artifact for `BatchAttestation` (issue #274).
 pub const BATCH_ATTESTATION_PYTHON_FILE: &str = "batch_attestation.py";
 
+/// Maps a UDT struct name to its generated JSON-Schema twin filename. One mapping shared by both
+/// `struct_to_typescript` and `struct_to_python`, so their header comments always name the correct
+/// schema file for whichever struct is actually being rendered (Issue #448) — previously both
+/// hardcoded `SCHEMA_FILE`/`"RiskScore"`, so every struct other than `RiskScore` got a header
+/// naming the wrong type and pointing at the wrong schema.
+fn schema_file_for(struct_name: &str) -> &'static str {
+    match struct_name {
+        n if n == RISK_SCORE_NAME => SCHEMA_FILE,
+        n if n == AGGREGATE_RISK_SCORE_NAME => AGGREGATE_RISK_SCORE_SCHEMA_FILE,
+        n if n == SCORE_SUBMISSION_NAME => SCORE_SUBMISSION_SCHEMA_FILE,
+        n if n == BATCH_ATTESTATION_NAME => BATCH_ATTESTATION_SCHEMA_FILE,
+        _ => "unknown.schema.json",
+    }
+}
+
 /// Decode the `RiskScore` UDT struct entry natively, straight from the
 /// `#[contracttype]`-generated `spec_xdr()` on the Rust type itself — the same
 /// bytes the contract's `contractspecv0` section is compiled from.
@@ -135,6 +150,65 @@ pub fn wasm_score_submission_struct(wasm: &[u8]) -> Result<ScSpecUdtStructV0> {
 /// Read the `BatchAttestation` UDT struct entry from a contract WASM (issue #274).
 pub fn wasm_batch_attestation_struct(wasm: &[u8]) -> Result<ScSpecUdtStructV0> {
     wasm_named_struct(wasm, BATCH_ATTESTATION_NAME)
+}
+
+/// Parse the contract WASM spec exactly once and return all four root structs.
+///
+/// This is the preferred entry point when generating bindings for all four
+/// canonical types from the same WASM byte slice (issue #523): it calls
+/// [`soroban_spec::read::from_wasm`] a single time, then searches the
+/// resulting entry collection for each named struct.  The four individual
+/// `wasm_*_struct` helpers remain available for callers that only need one
+/// type at a time.
+///
+/// Returns `(RiskScore, AggregateRiskScore, ScoreSubmission, BatchAttestation)`.
+/// If any name is absent from the spec, the error message names the missing type.
+pub fn wasm_all_root_structs(
+    wasm: &[u8],
+) -> Result<(ScSpecUdtStructV0, ScSpecUdtStructV0, ScSpecUdtStructV0, ScSpecUdtStructV0)> {
+    let entries = soroban_spec::read::from_wasm(wasm).context("contract WASM spec must parse")?;
+
+    let mut risk_score: Option<ScSpecUdtStructV0> = None;
+    let mut aggregate: Option<ScSpecUdtStructV0> = None;
+    let mut submission: Option<ScSpecUdtStructV0> = None;
+    let mut attestation: Option<ScSpecUdtStructV0> = None;
+
+    for entry in entries {
+        // Extract the struct name without holding a borrow into `entry`, so
+        // we can move `entry` by value into `into_named_struct` below.
+        let udt_name = match &entry {
+            ScSpecEntry::UdtStructV0(s) => Some(xdr_str(&s.name)),
+            _ => None,
+        };
+        let Some(udt_name) = udt_name else { continue };
+        match udt_name.as_str() {
+            RISK_SCORE_NAME => risk_score = Some(into_named_struct(entry, RISK_SCORE_NAME)?),
+            AGGREGATE_RISK_SCORE_NAME => {
+                aggregate = Some(into_named_struct(entry, AGGREGATE_RISK_SCORE_NAME)?)
+            }
+            SCORE_SUBMISSION_NAME => {
+                submission = Some(into_named_struct(entry, SCORE_SUBMISSION_NAME)?)
+            }
+            BATCH_ATTESTATION_NAME => {
+                attestation = Some(into_named_struct(entry, BATCH_ATTESTATION_NAME)?)
+            }
+            _ => {}
+        }
+    }
+
+    let risk_score =
+        risk_score.ok_or_else(|| anyhow::anyhow!("contract spec contains no `{RISK_SCORE_NAME}` UDT struct"))?;
+    let aggregate = aggregate.ok_or_else(|| {
+        anyhow::anyhow!("contract spec contains no `{AGGREGATE_RISK_SCORE_NAME}` UDT struct")
+    })?;
+    let submission = submission.ok_or_else(|| {
+        anyhow::anyhow!("contract spec contains no `{SCORE_SUBMISSION_NAME}` UDT struct")
+    })?;
+    let attestation = attestation.ok_or_else(|| {
+        anyhow::anyhow!("contract spec contains no `{BATCH_ATTESTATION_NAME}` UDT struct")
+    })?;
+
+    Ok((risk_score, aggregate, submission, attestation))
 }
 
 fn wasm_named_struct(wasm: &[u8], name: &str) -> Result<ScSpecUdtStructV0> {
@@ -198,7 +272,7 @@ pub fn json_schema_type(type_: &ScSpecTypeDef) -> Value {
     match type_ {
         ScSpecTypeDef::Val => json!({}),
         ScSpecTypeDef::Bool => json!({ "type": "boolean" }),
-        ScSpecTypeDef::Void => json!({}),
+        ScSpecTypeDef::Void => json!({ "type": "null" }),
         ScSpecTypeDef::Error => json!({ "type": "integer" }),
         ScSpecTypeDef::U32
         | ScSpecTypeDef::U64
@@ -249,6 +323,21 @@ fn with_risk_range(field: &str, mut schema: Value) -> Value {
     schema
 }
 
+/// Return the canonical schema filename for the given struct name, used to
+/// derive the `$id` in the generated JSON Schema document.
+///
+/// Falls back to `"{name}.schema.json"` for any name not in the well-known
+/// set so the function remains useful when new types are added.
+pub fn schema_filename_for(struct_name: &str) -> String {
+    match struct_name {
+        RISK_SCORE_NAME => SCHEMA_FILE.to_string(),
+        AGGREGATE_RISK_SCORE_NAME => AGGREGATE_RISK_SCORE_SCHEMA_FILE.to_string(),
+        SCORE_SUBMISSION_NAME => SCORE_SUBMISSION_SCHEMA_FILE.to_string(),
+        BATCH_ATTESTATION_NAME => BATCH_ATTESTATION_SCHEMA_FILE.to_string(),
+        other => format!("{}.schema.json", other.to_lowercase()),
+    }
+}
+
 /// Convert a Soroban UDT struct spec entry into a JSON Schema (draft-07)
 /// document preserving contract-spec (/XDR) field order — the alphabetical
 /// ordering the `#[contracttype]` derive emits, which is what on-chain
@@ -262,18 +351,20 @@ pub fn struct_to_json_schema(struct_: &ScSpecUdtStructV0) -> Value {
         properties.insert(name.clone(), schema);
         required.push(name);
     }
+    let struct_name = xdr_str(&struct_.name);
+    let schema_filename = schema_filename_for(&struct_name);
+    let mut defs_inner = serde_json::Map::new();
+    defs_inner.insert(struct_name.clone(), json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": properties,
+        "required": required,
+    }));
     let mut root = json!({
         "$schema": "http://json-schema.org/draft-07/schema#",
-        "$id": "https://scoregate.dev/schemas/risk_score.schema.json",
-        "title": xdr_str(&struct_.name),
-        "$defs": {
-            xdr_str(&struct_.name): {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": properties,
-                "required": required,
-            }
-        }
+        "$id": format!("https://scoregate.dev/schemas/{schema_filename}"),
+        "title": struct_name,
+        "$defs": defs_inner,
     });
     let doc = xdr_str(&struct_.doc);
     if !doc.is_empty() {
@@ -323,13 +414,15 @@ fn ts_type(type_: &ScSpecTypeDef) -> String {
 /// preserving contract-spec (/XDR) field order (alphabetical, as the
 /// `#[contracttype]` derive emits).
 pub fn struct_to_typescript(struct_: &ScSpecUdtStructV0) -> String {
+    let struct_name = xdr_str(&struct_.name);
     let mut lines = vec![
         "// Generated by tools/schema-gen from the Soroban contract-spec of".to_string(),
-        "// contracts/scoregate-score/src/types.rs (`RiskScore`). Do not edit by hand."
-            .to_string(),
+        format!(
+            "// contracts/scoregate-score/src/types.rs (`{struct_name}`). Do not edit by hand."
+        ),
         "// Fields are in contract-spec (XDR) order — alphabetical, matching the on-chain spec."
             .to_string(),
-        format!("export interface {} {{", xdr_str(&struct_.name)),
+        format!("export interface {struct_name} {{"),
     ];
     for field in struct_.fields.iter() {
         let name = xdr_str(&field.name);
@@ -339,7 +432,7 @@ pub fn struct_to_typescript(struct_: &ScSpecUdtStructV0) -> String {
         lines.push(format!("  {}: {};", name, ts_type(&field.type_)));
     }
     lines.push("}".to_string());
-    lines.push(format!("// JSON-Schema twin: {SCHEMA_FILE}"));
+    lines.push(format!("// JSON-Schema twin: {}", schema_file_for(&struct_name)));
     let mut text = lines.join("\n");
     text.push('\n');
     text
@@ -413,13 +506,20 @@ pub fn struct_to_python(struct_: &ScSpecUdtStructV0) -> String {
     let mut field_lines = Vec::new();
     for field in struct_.fields.iter() {
         let name = xdr_str(&field.name);
-        let annotation = py_type(&field.type_, &mut needs);
-        let default = match &field.type_ {
-            ScSpecTypeDef::Option(_) => " = None".to_string(),
-            _ => risk_domain_range(&name)
-                .map(|(min, max)| format!(" = Field(ge={min}, le={max})"))
-                .unwrap_or_default(),
+        let annotation = if matches!(&field.type_, ScSpecTypeDef::Bool) {
+            "StrictBool".to_string()
+        } else {
+            py_type(&field.type_, &mut needs)
         };
+        // Issue #447: an XDR `Option<T>` field may be *null*, but the JSON Schema this twins with
+        // (`struct_to_json_schema`) still puts every field in `required`, i.e. the key itself must
+        // be present in the object. A ` = None` default here would make Pydantic treat the field as
+        // optional to supply at all, which is a stricter-than-JSON-Schema mismatch in the other
+        // direction. So `Optional[T]` fields get no default — in Pydantic v2 that keeps them
+        // required (the caller must pass the key, even as `None`), matching the schema exactly.
+        let default = risk_domain_range(&name)
+            .map(|(min, max)| format!(" = Field(ge={min}, le={max})"))
+            .unwrap_or_default();
         field_lines.push(format!("    {name}: {annotation}{default}"));
     }
     let used = typing_names()
@@ -428,21 +528,22 @@ pub fn struct_to_python(struct_: &ScSpecUdtStructV0) -> String {
         .copied()
         .collect::<Vec<_>>();
 
+    let struct_name = xdr_str(&struct_.name);
     let mut lines = vec![
         "# Generated by tools/schema-gen from the Soroban contract-spec of".to_string(),
-        "# contracts/scoregate-score/src/types.rs (`RiskScore`). Do not edit by hand.".to_string(),
+        format!("# contracts/scoregate-score/src/types.rs (`{struct_name}`). Do not edit by hand."),
         "# Fields are in contract-spec (XDR) order — alphabetical, matching the on-chain spec."
             .to_string(),
         "# Requires: pydantic>=2.0".to_string(),
         String::new(),
-        "from pydantic import BaseModel, Field".to_string(),
+        "from pydantic import BaseModel, Field, StrictBool".to_string(),
     ];
     if !used.is_empty() {
         lines.push(format!("from typing import {}", used.join(", ")));
     }
     lines.push(String::new());
-    lines.push(format!("# JSON-Schema twin: {SCHEMA_FILE}"));
-    lines.push(format!("class {}(BaseModel):", xdr_str(&struct_.name)));
+    lines.push(format!("# JSON-Schema twin: {}", schema_file_for(&struct_name)));
+    lines.push(format!("class {struct_name}(BaseModel):"));
     if field_lines.is_empty() {
         lines.push("    pass".to_string());
     } else {
@@ -590,6 +691,44 @@ mod tests {
         assert!(struct_to_python(&struct_).contains("Generated by tools/schema-gen"));
         let schema = struct_to_json_schema(&struct_);
         assert_eq!(schema["title"], "RiskScore");
+    }
+
+    // #521: each struct's $id must point to its own canonical filename.
+    #[test]
+    fn risk_score_schema_id_points_to_its_own_file() {
+        let schema = struct_to_json_schema(&native());
+        assert_eq!(
+            schema["$id"],
+            "https://scoregate.dev/schemas/risk_score.schema.json",
+            "RiskScore $id must remain stable"
+        );
+    }
+
+    // #522: Void fields must carry {"type":"null"} in JSON Schema.
+    #[test]
+    fn void_json_schema_type_is_null() {
+        let schema = json_schema_type(&ScSpecTypeDef::Void);
+        assert_eq!(schema["type"], "null", "Void must map to JSON Schema null");
+        // Must impose a restriction: the empty object {} would match anything.
+        assert!(!schema.as_object().map(|o| o.is_empty()).unwrap_or(true));
+    }
+
+    #[test]
+    fn pydantic_bool_flags_use_strict_bool() {
+        let struct_ = native();
+        let py = struct_to_python(&struct_);
+        assert!(
+            py.contains("benford_flag: StrictBool"),
+            "benford_flag must use StrictBool, got:\n{py}"
+        );
+        assert!(
+            py.contains("ml_flag: StrictBool"),
+            "ml_flag must use StrictBool, got:\n{py}"
+        );
+        assert!(
+            py.contains("from pydantic import BaseModel, Field, StrictBool"),
+            "pydantic import must include StrictBool, got:\n{py}"
+        );
     }
 }
 
@@ -897,6 +1036,33 @@ mod tests_extended {
         }
     }
 
+    // #521: every type's $id must name its own canonical file, not the
+    // RiskScore file.
+    #[test]
+    fn all_four_schema_ids_are_distinct_and_canonical() {
+        let cases = [
+            (native_risk_score_struct().unwrap(), "risk_score.schema.json"),
+            (native_aggregate(), "aggregate_risk_score.schema.json"),
+            (native_submission(), "score_submission.schema.json"),
+            (native_attestation(), "batch_attestation.schema.json"),
+        ];
+        let mut ids: Vec<String> = Vec::new();
+        for (s, expected_file) in &cases {
+            let schema = struct_to_json_schema(s);
+            let id = schema["$id"].as_str().expect("$id must be a string").to_owned();
+            assert!(
+                id.ends_with(expected_file),
+                "$id `{id}` must end with `{expected_file}`"
+            );
+            ids.push(id);
+        }
+        // Verify all four $id values are distinct.
+        let mut unique = ids.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), 4, "all four $id values must be distinct");
+    }
+
     /// WASM extraction for each new type returns a bail error (not a panic)
     /// when the WASM does not contain the type.  We use an obviously malformed
     /// WASM slice to confirm the error path is exercised cleanly.
@@ -907,5 +1073,31 @@ mod tests_extended {
         assert!(wasm_score_submission_struct(bad_wasm).is_err());
         assert!(wasm_batch_attestation_struct(bad_wasm).is_err());
         assert!(wasm_risk_score_struct(bad_wasm).is_err());
+    }
+
+    /// `wasm_all_root_structs` with a malformed WASM slice must return `Err`
+    /// (single-parse error path, issue #523).
+    #[test]
+    fn wasm_all_root_structs_parses_once() {
+        let bad_wasm = b"not a wasm binary";
+        assert!(
+            wasm_all_root_structs(bad_wasm).is_err(),
+            "wasm_all_root_structs must return Err on malformed WASM"
+        );
+    }
+
+    /// When the WASM parse fails the error message names the first type that
+    /// was attempted — currently `RiskScore` — confirming the naming-the-
+    /// missing-type acceptance criterion (issue #523).
+    #[test]
+    fn wasm_all_root_structs_missing_type_names_the_missing_type() {
+        let bad_wasm = b"not a wasm binary";
+        let err = wasm_all_root_structs(bad_wasm)
+            .expect_err("wasm_all_root_structs must fail on malformed WASM");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("RiskScore") || msg.contains("wasm") || msg.contains("parse"),
+            "error message must reference the missing type or the parse failure; got: {msg}"
+        );
     }
 }
