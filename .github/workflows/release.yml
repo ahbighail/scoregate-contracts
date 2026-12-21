@@ -204,18 +204,46 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.ref }}
       - name: Generate release notes
+        env:
+          TAG_NAME: ${{ github.ref_name }}
         run: |
+          # Issue #446: pull the CHANGELOG.md section for the tag actually being released, not
+          # whatever the file's first "## " heading happens to be (almost always "## [Unreleased]",
+          # which describes work not yet in this tag). CHANGELOG.md headings look like
+          # "## [3.0.0] - 2026-06-22" for a tag named "contract-v3.0.0", so strip the "contract-v"
+          # prefix to get the version and match on "## [<version>]".
+          VERSION="${TAG_NAME#contract-v}"
           NOTES=""
-          if [ -f CHANGELOG.md ]; then
-            NOTES=$(sed -n '/^## /,/^## /p' CHANGELOG.md | head -n -1 || true)
+          if [ -f CHANGELOG.md ] && [ -n "$VERSION" ] && [ "$VERSION" != "$TAG_NAME" ]; then
+            NOTES=$(awk -v heading="## [$VERSION]" '
+              index($0, heading) == 1 { found=1; next }
+              found && /^## / { exit }
+              found { print }
+            ' CHANGELOG.md)
           fi
           if [ -z "$NOTES" ]; then
-            PREV_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)
+            echo "No CHANGELOG.md section found for $TAG_NAME (expected a heading starting with \"## [$VERSION]\"); falling back to the commit range since the previous contract-v tag." >&2
+            # Only consider other contract-v* tags reachable from the commit *before* this tag, so
+            # an unrelated tag namespace (e.g. a future sdk-v*/app-v* prefix) and this tag itself
+            # can't be picked as "the previous tag". --sort=-v:refname puts the highest version
+            # first, so PREV_TAG is the true immediate predecessor, not just "some older tag".
+            PREV_TAG=$(git tag --list 'contract-v*' --merged "${TAG_NAME}^" --sort=-v:refname | head -n1)
             if [ -z "$PREV_TAG" ]; then
-              echo "First release; no previous tag found." >&2
+              echo "First contract-v release; no previous contract-v tag found." >&2
               NOTES="Initial release."
             else
-              NOTES=$(git log --pretty=format:'- %s' "${PREV_TAG}..HEAD" || true)
+              # Guard against more than one contract-v tag pointing at PREV_TAG's commit, which
+              # would make "the previous tag" ambiguous rather than a safe guess.
+              SAME_COMMIT_COUNT=$(git tag --list 'contract-v*' --points-at "$PREV_TAG" | wc -l)
+              if [ "$SAME_COMMIT_COUNT" -gt 1 ]; then
+                echo "::error::Ambiguous previous release: multiple contract-v tags point at the same commit as $PREV_TAG. Refusing to guess the commit range — add a CHANGELOG.md section for $TAG_NAME instead." >&2
+                exit 1
+              fi
+              NOTES=$(git log --pretty=format:'- %s' "${PREV_TAG}..${TAG_NAME}" || true)
+              if [ -z "$NOTES" ]; then
+                echo "::error::No commits found between $PREV_TAG and $TAG_NAME. Refusing to publish empty release notes." >&2
+                exit 1
+              fi
             fi
           fi
           echo "$NOTES" > release_notes.md

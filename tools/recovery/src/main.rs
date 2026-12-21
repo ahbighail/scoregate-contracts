@@ -271,17 +271,46 @@ fn cmd_export(output: &PathBuf, input: Option<&Path>) -> Result<()> {
 /// First `max` bytes of `s`, or the whole string if it's shorter. Plain byte
 /// slicing (`&s[..n]`) panics on an empty or short root string — which a
 /// corrupt or uninitialized snapshot can genuinely produce (Issue #122) —
-/// so this bounds `n` to what the string actually has.
+/// so this bounds `n` to what the string actually has. It also bounds `n`
+/// down to the nearest char boundary so a root containing multi-byte UTF-8
+/// (which should already be rejected by `validate_root` before this is ever
+/// called) can't land mid-character and panic (Issue #449); this is
+/// defense-in-depth, not the primary fix.
 fn truncated<'a>(s: &'a str, max: usize) -> &'a str {
-    &s[..s.len().min(max)]
+    let mut end = s.len().min(max);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Rejects a root that isn't a well-formed 64-character hex string, with an actionable message
+/// naming the field and the file it came from. Hex digits are ASCII by definition, so this also
+/// guarantees every root handed to `truncated` is plain ASCII and can never panic on a non-char
+/// boundary (Issue #449).
+fn validate_root(name: &str, root: &str, snapshot_path: &Path) -> Result<()> {
+    if root.len() != 64 || !root.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!(
+            "Invalid {name} in snapshot {}: expected 64 hex characters, got {:?}",
+            snapshot_path.display(),
+            root
+        );
+    }
+    Ok(())
 }
 
 /// Compares two snapshots and writes the report. Returns whether every root and the entry count
 /// match, so the caller can decide whether a difference is a failure; the report is written either
-/// way. Unreadable or malformed snapshots are an error.
+/// way. Unreadable, malformed, or non-hex-root snapshots are an error.
 fn cmd_reconcile(snapshot_a: &PathBuf, snapshot_b: &PathBuf, output: &PathBuf) -> Result<bool> {
     let snap_a: StateSnapshot = load_snapshot(snapshot_a)?;
     let snap_b: StateSnapshot = load_snapshot(snapshot_b)?;
+
+    for (snap, path) in [(&snap_a, snapshot_a.as_path()), (&snap_b, snapshot_b.as_path())] {
+        validate_root("score_root", &snap.score_root, path)?;
+        validate_root("config_root", &snap.config_root, path)?;
+        validate_root("auth_root", &snap.auth_root, path)?;
+    }
 
     let score_match = snap_a.score_root == snap_b.score_root;
     let config_match = snap_a.config_root == snap_b.config_root;
