@@ -30,9 +30,33 @@ def run_replay(*args):
     return done.stdout
 
 
+def is_header_line(line):
+    # Mirrors tools/replay/src/main.rs's process_snapshot: a line is a schema
+    # header only when it is the first non-blank line and parses as JSON with
+    # a mandatory integer "schema_version" field (see ReplayFileHeader in
+    # tools/replay/src/schema.rs). Any SnapshotEntry line lacks that field and
+    # is always counted.
+    try:
+        parsed = json.loads(line)
+    except ValueError:
+        return False
+    return isinstance(parsed, dict) and isinstance(parsed.get("schema_version"), int) and not isinstance(parsed.get("schema_version"), bool)
+
+
 def entry_count(relative):
     with open(os.path.join(REPLAY_DIR, relative), encoding="utf-8") as handle:
-        return sum(1 for line in handle if line.strip())
+        count = 0
+        first = True
+        for line in handle:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if first:
+                first = False
+                if is_header_line(stripped):
+                    continue
+            count += 1
+        return count
 
 
 def collect(problems):

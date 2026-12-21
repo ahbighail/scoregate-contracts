@@ -135,8 +135,22 @@ def fetch_events(rpc_url, contract_id, start_ledger, limit=100,
             print(f"RPC Response Error: {res['error']}", file=sys.stderr)
             sys.exit(1)
 
-        result = res.get("result", {})
-        page_events = result.get("events", [])
+        if "result" not in res:
+            print(
+                f"RPC Error: malformed response: missing 'result' field: {res}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+        result = res["result"]
+        if "events" not in result:
+            print(
+                f"RPC Error: malformed response: missing 'events' field in result: {result}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+        page_events = result["events"]
         if not page_events:
             break
 
