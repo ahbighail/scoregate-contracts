@@ -52,7 +52,9 @@ if ! command -v twiggy &> /dev/null; then
 fi
 
 generate_report() {
-  echo "# WASM Binary Size Report: scoregate-score.wasm"
+  local artifact_name
+  artifact_name="$(basename "$WASM_PATH")"
+  echo "# WASM Binary Size Report: $artifact_name"
   echo ""
   echo "Binary: $WASM_PATH"
   echo "Binary Size: $(wc -c < "$WASM_PATH" | tr -d ' ') bytes"

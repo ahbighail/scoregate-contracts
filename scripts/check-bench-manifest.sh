@@ -11,6 +11,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 CRATE_DIR="${REPO_ROOT}/contracts/scoregate-score"
 MANIFEST="${CRATE_DIR}/Cargo.toml"
+PYTHON="${PYTHON:-python3}"
 STATUS=0
 
 # Names of the Criterion benchmarks, from the sources.
