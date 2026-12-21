@@ -541,6 +541,20 @@ pub fn replay_campaign(campaign: &Campaign) -> Result<CampaignReport> {
 }
 
 pub fn load_campaign(path: &Path) -> Result<Campaign> {
+    // Check the file size from metadata before reading any bytes into memory.
+    // This prevents an oversized fixture from exhausting the heap during fs::read
+    // or serde_json::from_slice before validate_campaign can run its own check.
+    let file_size = std::fs::metadata(path)
+        .with_context(|| format!("reading metadata for {}", path.display()))?
+        .len();
+    if file_size > MAX_ENCODED_CAMPAIGN_BYTES as u64 {
+        bail!(
+            "fixture {} is {} bytes; maximum is {}",
+            path.display(),
+            file_size,
+            MAX_ENCODED_CAMPAIGN_BYTES
+        );
+    }
     let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let campaign =
         serde_json::from_slice(&bytes).with_context(|| format!("decoding {}", path.display()))?;
