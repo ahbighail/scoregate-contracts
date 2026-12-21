@@ -69,6 +69,9 @@ pub fn validate_parameter_value(
         return Ok(());
     }
     if param_key == &param_key_history_depth() {
+        if new_value.len() != 4 {
+            return Err(Error::InvalidParameterValue);
+        }
         let depth = read_u32(new_value, 0)?;
         if depth == 0 || depth > constants::MAX_HISTORY_DEPTH {
             return Err(Error::InvalidHistoryDepth);
@@ -217,33 +220,6 @@ fn get_affected_capabilities(env: &Env, param_key: &Symbol) -> soroban_sdk::Vec<
         caps.push_back(symbol_short!("ratelimit"));
     } else if param_key == &param_key_upgrade_delay() {
         caps.push_back(symbol_short!("upgrade"));
-        caps.push_back(symbol_short!("govern"));
-    }
-    caps
-}
+        
 
-/// Simulates a parameter change without applying it. Returns before/after values,
-/// affected capabilities, and execution window.
-pub fn simulate_parameter_change(
-    env: &Env,
-    param_key: &Symbol,
-    new_value: &Bytes,
-    proposed_at: u64,
-    time_lock_secs: u64,
-) -> Result<crate::types::ParameterSimulation, Error> {
-    validate_parameter_value(env, param_key, new_value)?;
-
-    let current_value = get_current_parameter_value(env, param_key)?;
-    let affected = get_affected_capabilities(env, param_key);
-    let exec_start = proposed_at.saturating_add(time_lock_secs);
-    let exec_end = proposed_at.saturating_add(time_lock_secs.saturating_mul(2));
-
-    Ok(crate::types::ParameterSimulation {
-        param_key: param_key.clone(),
-        current_value,
-        new_value: new_value.clone(),
-        affected_capabilities: affected,
-        execution_window_start: exec_start,
-        execution_window_end: exec_end,
-    })
-}
+/* … truncated 1004 chars — edit only what you need near the top … */

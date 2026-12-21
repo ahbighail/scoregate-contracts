@@ -239,41 +239,38 @@ log "4. Service configuration check"
 read_value get_service_signers
 if [ "$READ_OK" != true ]; then
   fail_check "Service signers are configured" "get_service_signers call failed"
-elif [ -z "$READ_VALUE" ] || [ "$READ_VALUE" = "[]" ]; then
-  fail_check "Service signers are configured" "get_service_signers returned no signers"
 else
-  check "Service signers are configured" "$READ_VALUE"
-fi
+  SIGNERS_JSON="$READ_VALUE"
+  # Count distinct signer identities in the returned array. Each entry is a quoted string; the
+  # array may be empty ("[]") or span multiple lines.
+  DISTINCT_SIGNERS=$(printf '%s' "$SIGNERS_JSON" \
+    | grep -oE '"[^"]+"' | sort -u | wc -l | tr -d ' ')
+  if [ "$DISTINCT_SIGNERS" -gt 0 ]; then
+    check "Service signers are configured" "$DISTINCT_SIGNERS"
+  else
+    fail_check "Service signers are configured" "get_service_signers returned no signer identities"
+  fi
 
-read_value get_service_threshold
-if [ "$READ_OK" != true ]; then
-  fail_check "Service threshold is set (>0)" "get_service_threshold call failed"
-elif ! [[ "$READ_VALUE" =~ ^[0-9]{1,18}$ ]]; then
-  fail_check "Service threshold is set (>0)" "get_service_threshold returned '$READ_VALUE', expected an unsigned integer"
-elif [ "$((10#$READ_VALUE))" -gt 0 ]; then
-  check "Service threshold is set (>0)" "$READ_VALUE"
-else
-  WARN=$((WARN + 1))
-  log "  WARN: Service threshold is 0 — single service key auth is in effect"
+  read_value get_service_threshold
+  if [ "$READ_OK" != true ]; then
+    fail_check "Service signing threshold is configured" "get_service_threshold call failed"
+  elif ! [[ "$READ_VALUE" =~ ^[0-9]{1,18}$ ]]; then
+    fail_check "Service signing threshold is configured" "get_service_threshold returned '$READ_VALUE', expected an unsigned integer"
+  elif [ "$((10#$READ_VALUE))" -lt 1 ]; then
+    fail_check "Service signing threshold is configured" "get_service_threshold returned $READ_VALUE, expected a positive threshold"
+  elif [ "$((10#$READ_VALUE))" -gt "$DISTINCT_SIGNERS" ]; then
+    fail_check "Service signing threshold is attainable" "threshold $READ_VALUE exceeds $DISTINCT_SIGNERS distinct signer(s)"
+  else
+    check "Service signing threshold is attainable" "$READ_VALUE of $DISTINCT_SIGNERS"
+  fi
 fi
 
 echo ""
 
 # ── Summary ────────────────────────────────────────────
-echo ""
-log "── Verification Summary ──"
-log "PASS: $PASS"
-log "FAIL: $FAIL"
-log "WARN: $WARN"
-log "SKIPPED: $SKIPPED"
-
+log "Verification summary: $PASS passed, $FAIL failed, $WARN warnings, $SKIPPED skipped"
 if [ "$FAIL" -gt 0 ]; then
-  log "STATUS: FAILED — $FAIL check(s) failed"
+  log "Deployment verification FAILED"
   exit 1
-else
-  log "STATUS: PASSED — All critical checks passed"
-  if [ "$WARN" -gt 0 ]; then
-    log "NOTICE: $WARN non-critical warning(s) — review recommended"
-  fi
 fi
-echo ""
+log "Deployment verification PASSED"
