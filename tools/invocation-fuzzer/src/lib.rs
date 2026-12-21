@@ -603,7 +603,10 @@ impl XorShift64 {
     }
 
     fn index(&mut self, upper: usize) -> usize {
-        (self.next() as usize) % upper
+        // Take the remainder in a fixed-width type so the selected index does
+        // not depend on the host pointer width (Issue #535): narrowing to
+        // usize before the modulo would discard high bits on 32-bit hosts.
+        (self.next() % upper as u64) as usize
     }
 }
 
@@ -959,6 +962,36 @@ mod tests {
             .expect_err("empty corpus must be rejected")
             .to_string()
             .contains("at least one"));
+    }
+
+    #[test]
+    fn index_selection_vector_is_host_width_independent() {
+        // Pin the exact index sequence for RNG outputs whose upper bits are
+        // nonzero (values above u32::MAX). The same vector must hold on both
+        // 32-bit and 64-bit hosts (Issue #535).
+        let mut rng = XorShift64::new(0x1234_5678_9abc_def0);
+        let outputs: Vec<u64> = (0..8).map(|_| rng.next()).collect();
+        assert!(outputs.iter().any(|value| *value > u64::from(u32::MAX)));
+
+        let mut rng = XorShift64::new(0x1234_5678_9abc_def0);
+        let indices: Vec<usize> = (0..8).map(|_| rng.index(7)).collect();
+        let expected: Vec<usize> =
+            outputs.iter().map(|value| (value % 7) as usize).collect();
+        assert_eq!(indices, expected);
+        assert_eq!(indices, vec![4, 3, 2, 3, 1, 3, 6, 0]);
+    }
+
+    #[test]
+    fn index_uses_full_width_remainder_for_large_outputs() {
+        // A single output with nonzero upper bits must reduce modulo the
+        // bound using all 64 bits, not a truncated 32-bit value.
+        let mut rng = XorShift64::new(0xffff_ffff_ffff_ffff);
+        let value = rng.next();
+        assert!(value > u64::from(u32::MAX));
+
+        let mut rng = XorShift64::new(0xffff_ffff_ffff_ffff);
+        assert_eq!(rng.index(10), (value % 10) as usize);
+        assert_eq!(rng.index(10), (value % 10) as usize);
     }
 
     #[test]

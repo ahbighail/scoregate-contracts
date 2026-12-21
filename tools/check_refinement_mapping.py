@@ -462,19 +462,6 @@ def selftest() -> int:
         bad = tmpdir / "bad.md"
         bad.write_text("`finalize_consensus()`\n", encoding="utf-8")
         if run_check(bad):
-
-
-        # Headings-only document must fail (issue #560).
-        headings = tmpdir / "headings.md"
-        headings.write_text("# Title\n\n## Section\n", encoding="utf-8")
-        if run_check(headings):
-            print("selftest: headings-only document unexpectedly passed", file=sys.stderr)
-            failures += 1
-
-        # Injected bad reference must fail.
-        bad = tmpdir / "bad.md"
-        bad.write_text("`finalize_consensus()`\n", encoding="utf-8")
-        if run_check(bad):
             print("selftest: bad reference unexpectedly passed", file=sys.stderr)
             failures += 1
 

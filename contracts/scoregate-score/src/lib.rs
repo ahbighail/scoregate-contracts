@@ -285,6 +285,9 @@ mod test_decay_differential;
 #[cfg(test)]
 mod test_storage;
 
+#[cfg(test)]
+mod test_score_variance;
+
 use soroban_sdk::{
     contract, contractimpl, crypto::Hash, symbol_short, token, Address, Bytes, BytesN, Env,
     IntoVal, Symbol, SymbolStr, TryFromVal, Vec,
@@ -14515,6 +14518,100 @@ impl ScoreGateScoreContract {
         storage::get_alert_acknowledgement(&env, &alert_type)
     }
 }
+
+#[cfg(test)]
+mod test_score_variance {
+    extern crate std;
+    use super::*;
+    use soroban_sdk::{testutils::Address as _, symbol_short, Env, Vec};
+
+    fn setup(env: &Env) -> (ScoreGateScoreContractClient<'_>, Address, Address, Symbol) {
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, ScoreGateScoreContract);
+        let client = ScoreGateScoreContractClient::new(env, &contract_id);
+        let admin = Address::generate(env);
+        let service = Address::generate(env);
+        client.initialize(&admin, &service);
+        let wallet = Address::generate(env);
+        let pair = symbol_short!("XLM_USDC");
+        (client, admin, wallet, pair)
+    }
+
+    #[test]
+    fn variance_of_zero_and_one_is_25_hundredths() {
+        let env = Env::default();
+        let (client, _admin, wallet, pair) = setup(&env);
+        client.submit_score(&Vec::new(&env), &wallet, &pair, &0, &false, &false, &1, &50, &1, &None);
+        client.submit_score(&Vec::new(&env), &wallet, &pair, &1, &false, &false, &1, &50, &1, &None);
+        assert_eq!(client.get_score_variance(&wallet, &pair), Some(25));
+    }
+
+    #[test]
+    fn variance_of_constant_series_is_zero() {
+        let env = Env::default();
+        let (client, _admin, wallet, pair) = setup(&env);
+        for _ in 0..4 {
+            client.submit_score(&Vec::new(&env), &wallet, &pair, &7, &false, &false, &1, &50, &1, &None);
+        }
+        assert_eq!(client.get_score_variance(&wallet, &pair), Some(0));
+    }
+
+    #[test]
+    fn variance_requires_at_least_two_observations() {
+        let env = Env::default();
+        let (client, _admin, wallet, pair) = setup(&env);
+        assert_eq!(client.get_score_variance(&wallet, &pair), None);
+        client.submit_score(&Vec::new(&env), &wallet, &pair, &5, &false, &false, &1, &50, &1, &None);
+        assert_eq!(client.get_score_variance(&wallet, &pair), None);
+    }
+}
+
+    /// Computes the variance of the historical score series for `wallet` /
+    /// `asset_pair`, expressed in hundredths of a score squared.
+    ///
+    /// The variance is computed exactly using the integer identity
+    /// `n * sum(x^2) - (sum x)^2` in a wide accumulator, so the mean is never
+    /// rounded before squaring. Only the final scaled result is rounded.
+    ///
+    /// Returns `None` when fewer than two observations exist, and `Some(0)`
+    /// for a constant series.
+    pub fn get_score_variance(
+        env: Env,
+        wallet: Address,
+        asset_pair: Symbol,
+    ) -> Option<u64> {
+        if !Self::asset_pair_is_bounded(&env, &asset_pair) {
+            return None;
+        }
+        let history = storage::get_score_history(&env, &wallet, &asset_pair);
+        let n = history.len();
+        if n < 2 {
+            return None;
+        }
+
+        let mut sum: u128 = 0;
+        let mut sum_sq: u128 = 0;
+        for i in 0..n {
+            let entry = history.get(i)?;
+            let x = entry.score as u128;
+            sum += x;
+            sum_sq += x * x;
+        }
+
+        let n128 = n as u128;
+        // Exact numerator of the variance: n * sum(x^2) - (sum x)^2.
+        let numerator = n128 * sum_sq - sum * sum;
+        if numerator == 0 {
+            return Some(0);
+        }
+
+        // Variance = numerator / n^2. Scale to hundredths of a score squared
+        // and round only the final scaled result (round half up).
+        let denominator = n128 * n128;
+        let scaled_num = numerator * 100u128;
+        let rounded = (scaled_num + denominator / 2) / denominator;
+        Some(rounded as u64)
+    }
 
 /// Integer square root (floor) for use in volatility std-dev computation.
 fn isqrt_u64(n: u64) -> u64 {
