@@ -40,9 +40,13 @@ def find_outcomes(report_dir):
 
 def describe(scenario):
     mutant = scenario.get("Mutant", {}) if isinstance(scenario, dict) else {}
+    if not isinstance(mutant, dict):
+        return "?"
     if mutant.get("name"):
         return str(mutant["name"])
     function = mutant.get("function") or {}
+    if not isinstance(function, dict):
+        function = {}
     parts = [str(mutant.get("file", "?")), str(function.get("function_name", "?"))]
     if mutant.get("replacement"):
         parts.append("-> " + str(mutant["replacement"]))
@@ -61,9 +65,11 @@ def load(path):
     counts = {"CaughtMutant": 0, "MissedMutant": 0, "Timeout": 0, "Unviable": 0}
     survivors = []
     for index, outcome in enumerate(data["outcomes"]):
-        if not isinstance(outcome, dict) or outcome.get("summary") not in KNOWN_SUMMARIES:
+        if not isinstance(outcome, dict):
+            raise RunFailure("outcome %d in %s is not an object" % (index, path))
+        summary = outcome.get("summary")
+        if not isinstance(summary, str) or summary not in KNOWN_SUMMARIES:
             raise RunFailure("outcome %d in %s has an unknown or missing summary" % (index, path))
-        summary = outcome["summary"]
         scenario = outcome.get("scenario")
         if scenario == "Baseline":
             if summary != "Success":
@@ -71,6 +77,12 @@ def load(path):
             continue
         if not isinstance(scenario, dict) or "Mutant" not in scenario:
             raise RunFailure("outcome %d in %s has an unknown scenario" % (index, path))
+        mutant = scenario["Mutant"]
+        if not isinstance(mutant, dict):
+            raise RunFailure("outcome %d in %s has a malformed Mutant record" % (index, path))
+        function = mutant.get("function")
+        if function is not None and not isinstance(function, dict):
+            raise RunFailure("outcome %d in %s has a malformed Mutant function" % (index, path))
         if summary in ("Success", "Failure"):
             raise RunFailure("mutant outcome %d (%s) ended as %s, not a test verdict" % (index, describe(scenario), summary))
         counts[summary] += 1

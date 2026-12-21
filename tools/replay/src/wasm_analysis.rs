@@ -260,12 +260,14 @@ pub fn compare_binaries(
     };
 
     let mut regressions = Vec::new();
-    let mut module_map: HashMap<String, u64> = HashMap::new();
 
-    // Build map of previous sizes
-    for module in &previous.modules {
-        module_map.insert(module.name.clone(), module.bytes);
-    }
+    // Compare modules and features in separate namespaces so a module and a
+    // feature sharing a name remain independently attributable, and feature
+    // bytes are never counted twice alongside module bytes.
+    let namespaces: [(&str, &[ModuleSize], &[ModuleSize]); 2] = [
+        ("module", &previous.modules, &current.modules),
+        ("feature", &previous.features, &current.features),
+    ];
 
     // Check current modules for regressions
     for module in &current.modules {
@@ -313,7 +315,6 @@ pub fn compare_binaries(
         requires_review,
     })
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,6 +383,5 @@ mod tests {
         let current = WasmBinaryAnalysis::new(400);
         let comparison = compare_binaries(previous, current).expect("decrease fits in i64");
         assert_eq!(comparison.total_difference_bytes, -600);
-    }
     }
 }

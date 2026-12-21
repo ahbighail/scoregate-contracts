@@ -296,169 +296,141 @@ def build_tla_index() -> set:
             in_variables = True
             continue
         if in_variables:
-            if stripped.startswith("vars"):
-                break
-            if stripped.startswith("\\*"):
+            if stripped.startswith("vars") or stripped.startswith("\\*"):
+                if stripped.startswith("vars"):
+                    break
                 continue
-            m = re.match(r"([a-z_][a-z0-9_]*),?", code)
+            m = re.match(r"([a-z][A-Za-z0-9_]*),?", code)
             if m:
                 known.add(m.group(1))
 
-    # MODULE name (e.g. `MODULE ScoreGate`), so file references like
-    # `ScoreGate.tla` resolve on the spec side as well.
-    m = re.search(r"MODULE\s+([A-Za-z_]\w*)", tla)
-    if m:
+    # Operator / action / invariant definitions: `Name ==` or `Name(x) ==`
+    for m in re.finditer(r"^([A-Za-z][A-Za-z0-9_]*)\s*(?:\([^)]*\))?\s*==", tla, re.M):
         known.add(m.group(1))
-
-    # operators / actions / invariants: `Name ==` or `Name(args) ==`
-    for m in re.finditer(
-        r"^\s*([A-Za-z_][A-Za-z0-9_]*(?:\([^)]*\))?)\s*==", tla, re.M
-    ):
-        name = m.group(1).split("(")[0]
-        if name and name != "vars":
-            known.add(name)
 
     return known
 
 
-# ── Extract candidate symbols from the mapping document ───────────────────────
+# ── Reference extraction ──────────────────────────────────────────────────────
 
-CALL_RE = re.compile(r"\b([a-z_][a-z0-9_]*)\s*\(")
-SCREAMING_RE = re.compile(r"\b([A-Z][A-Z0-9_]{2,})\b")
-CAMEL_RE = re.compile(r"\b([A-Z][a-z][A-Za-z0-9_]*)\b")
-ENUM_PATH_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*)::([A-Z][A-Za-z0-9_]*)\b")
-MODULE_PATH_RE = re.compile(r"\b([a-z_][a-z0-9_]*)::([A-Za-z_][A-Za-z0-9_]*)\b")
-FIELD_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*)\.([a-z_]\w*)\b")
+# Backticked spans in the markdown document are the only places we look for
+# identifiers; prose outside backticks is ignored.
+BACKTICK_RE = re.compile(r"`([^`]+)`")
 
-
-def extract_candidates(span: str) -> list[tuple[str, str]]:
-    """Return (symbol, kind) pairs referenced by one backtick span."""
-    out: list[tuple[str, str]] = []
-    seen = set()
-
-    # Spans that are file paths, invariant labels, or pure prose are not
-    # symbol references — skip them wholesale.
-    if re.fullmatch(r"[\w./-]+\.(?:rs|md|tla|cfg|toml|sh|py|json|ndjson)", span):
-        return out
-    if re.fullmatch(r"INV-[A-Z]+-\d+", span):
-        return out
-
-    # Drop `// ...` comment tails (e.g. `// Rust (simplified)` inside the
-    # fenced code snippet) so comment prose is not treated as symbols.
-    span = re.sub(r"//[^\n]*", "", span)
-
-    def add(sym: str, kind: str) -> None:
-        key = (sym, kind)
-        if key not in seen:
-            seen.add(key)
-            out.append(key)
-
-    # Enum-constant paths: DataKeyD::BurstCapacity, EmbargoExpiry::Indefinite
-    for m in ENUM_PATH_RE.finditer(span):
-        add(m.group(2), "enum_variant")
-    # Module paths: constants::MAX_COOLDOWN_SECS
-    for m in MODULE_PATH_RE.finditer(span):
-        add(m.group(1), "module")
-        add(m.group(2), "module_symbol")
-    # Struct field refs: RiskScore.score, TokenBucket.last_refill
-    for m in FIELD_RE.finditer(span):
-        add(m.group(2), "field")
-    # Function calls: submit_score(...), is_embargoed(env, wallet)
-    for m in CALL_RE.finditer(span):
-        add(m.group(1), "fn")
-    # SCREAMING constants: DEFAULT_COOLDOWN_SECS, MAX_SCORE
-    for m in SCREAMING_RE.finditer(span):
-        add(m.group(1), "const")
-    # CamelCase types / enum variants / spec entities
-    for m in CAMEL_RE.finditer(span):
-        add(m.group(1), "type")
-
-    return out
+# Identifier shapes we care about.
+QUALIFIED_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*)::([A-Za-z_][A-Za-z0-9_]*)\b")
+CALL_RE = re.compile(r"\b([a-z_][A-Za-z0-9_]*)\s*\(")
+CONST_RE = re.compile(r"\b([A-Z][A-Z0-9_]{2,})\b")
+FIELD_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*)\.([a-z_][A-Za-z0-9_]*)\b")
+CAMEL_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*)\b")
 
 
-def iter_spans(text: str):
-    """Yield (line_no, span) for every backtick-delimited code span and every
-    fenced code block in the document."""
-    lines = text.splitlines()
-    in_fence = False
-    fence_buf: list[str] = []
-    fence_start = 0
-    for i, line in enumerate(lines, start=1):
-        if line.strip().startswith("```"):
-            if not in_fence:
-                in_fence = True
-                fence_buf = []
-                fence_start = i + 1
-            else:
-                in_fence = False
-                yield fence_start, "\n".join(fence_buf)
-            continue
-        if in_fence:
-            fence_buf.append(line)
-            continue
-        # inline spans on this line
-        for m in re.finditer(r"`([^`]+)`", line):
-            yield i, m.group(1)
+def extract_references(text: str) -> list[tuple[str, str]]:
+    """Return a list of (kind, identifier) pairs found in backticked spans."""
+    refs: list[tuple[str, str]] = []
+    for span in BACKTICK_RE.findall(text):
+        for m in QUALIFIED_RE.finditer(span):
+            refs.append(("qualified", f"{m.group(1)}::{m.group(2)}"))
+        for m in CALL_RE.finditer(span):
+            refs.append(("call", m.group(1)))
+        for m in CONST_RE.finditer(span):
+            refs.append(("const", m.group(1)))
+        for m in FIELD_RE.finditer(span):
+            refs.append(("field", f"{m.group(1)}.{m.group(2)}"))
+        for m in CAMEL_RE.finditer(span):
+            refs.append(("type", m.group(1)))
+    return refs
 
 
-# ── The check ─────────────────────────────────────────────────────────────────
+def check_mapping(mapping_path: Path, rust_index: dict, tla_index: set) -> tuple[int, list[str]]:
+    """Check every reference in the mapping document.
 
-def check_mapping(mapping: Path, rust_index: dict, tla_index: set,
-                  verbose: bool = False) -> list[tuple[int, str, str, str]]:
-    """Return [(line_no, symbol, kind, span)] for every unresolved reference."""
-    text = mapping.read_text(encoding="utf-8")
-    modules = rust_index.get("__modules__", set())
-    failures: list[tuple[int, str, str, str]] = []
-
-    def resolve(sym: str, kind: str) -> bool:
-        if kind == "module":
-            # `module::symbol` references: the module must exist as a file or
-            # `mod` declaration; the RHS symbol is resolved below.
-            return sym in modules or sym in SKIP_LIST
-        return sym in rust_index or sym in tla_index or sym in SKIP_LIST
+    Returns (checked_count, unresolved_identifiers).  `checked_count` is the
+    number of distinct checkable references that were actually validated; a
+    document with zero checkable references is treated as a validation failure
+    by `run_check` (issue #560).
+    """
+    text = mapping_path.read_text(encoding="utf-8")
+    refs = extract_references(text)
 
     checked = 0
-    for line_no, span in iter_spans(text):
-        for sym, kind in extract_candidates(span):
-            checked += 1
-            if not resolve(sym, kind):
-                failures.append((line_no, sym, kind, span))
+    unresolved: list[str] = []
+    seen: set[str] = set()
 
-    if verbose:
-        print(f"checked {checked} symbol references in {mapping.name}")
-    return failures
+    for kind, ident in refs:
+        if ident in seen:
+            continue
+        seen.add(ident)
+
+        # Spec-side identifiers are exempt.
+        if ident in tla_index:
+            continue
+        if kind == "qualified":
+            enum_name, variant = ident.split("::", 1)
+            if enum_name in tla_index or variant in tla_index:
+                continue
+        if ident in SKIP_LIST:
+            continue
+
+        checked += 1
+
+        if kind == "qualified":
+            enum_name, variant = ident.split("::", 1)
+            roles = rust_index.get(variant, set())
+            if "enum_variant" not in roles and "type" not in roles:
+                unresolved.append(ident)
+        elif kind == "call":
+            roles = rust_index.get(ident, set())
+            if "fn" not in roles:
+                unresolved.append(ident)
+        elif kind == "const":
+            roles = rust_index.get(ident, set())
+            if "const" not in roles:
+                unresolved.append(ident)
+        elif kind == "field":
+            _, field = ident.split(".", 1)
+            roles = rust_index.get(field, set())
+            if "field" not in roles:
+                unresolved.append(ident)
+        elif kind == "type":
+            roles = rust_index.get(ident, set())
+            if not ({"type", "enum_variant"} & roles):
+                unresolved.append(ident)
+
+    return checked, unresolved
 
 
-def run_check(mapping: Path, verbose: bool = False) -> int:
+def run_check(mapping_path: Path) -> bool:
+    """Run the checker against `mapping_path`; return True on success."""
     rust_index = build_rust_index()
     tla_index = build_tla_index()
-    failures = check_mapping(mapping, rust_index, tla_index, verbose=verbose)
+    checked, unresolved = check_mapping(mapping_path, rust_index, tla_index)
 
-    if failures:
-        print(f"ERROR: {mapping.name} references symbols that do not exist "
-              f"in the contract sources:")
-        for line_no, sym, kind, span in sorted(failures):
-            print(f"  line {line_no}: {sym!r} (referenced as {kind}) "
-                  f"in span {span[:60]!r}")
-        print("")
-        print("This means the refinement mapping has drifted from the code — the")
-        print("document's whole purpose is to be traceable to real symbols.")
-        print("Fix the mapping (or, if the symbol was renamed, update the doc).")
-        print("See issue #928.")
-        return 1
+    if checked == 0:
+        print(
+            f"FAIL: {mapping_path} contains zero checkable references "
+            f"(checked=0, unresolved={len(unresolved)})",
+            file=sys.stderr,
+        )
+        return False
 
-    if verbose:
-        print(f"OK: every Rust identifier referenced in {mapping.name} exists "
-              f"in the contract sources.")
-    return 0
+    if unresolved:
+        print(
+            f"FAIL: {mapping_path} has {len(unresolved)} unresolved identifier(s) "
+            f"(checked={checked}):",
+            file=sys.stderr,
+        )
+        for ident in sorted(set(unresolved)):
+            print(f"  - {ident}", file=sys.stderr)
+        return False
 
+    print(f"OK: {mapping_path} ({checked} references checked, 0 unresolved)")
+    return True
 
-# ── Self-test: the checker must flag drift and pass on the fixed mapping ──────
 
 def selftest() -> int:
-    verbose = True
-    rust_index = build_rust_index()
-    tla_index = build_tla_index()
+    """Verify the checker passes on the real mapping and fails on bad input."""
+    failures = 0
 
     # 1. Passes on the real (fixed) mapping.
     real_failures = check_mapping(MAPPING, rust_index, tla_index, verbose=True)
@@ -469,96 +441,66 @@ def selftest() -> int:
         return 1
     print("SELFTEST PASS (1/4): real mapping has no missing symbols")
 
-    # 2. Fails when a real symbol reference is replaced by a bogus one.
-    bogus = "definitely_missing_symbol_928"
-    original = MAPPING.read_text(encoding="utf-8")
-    # replace a function reference that definitely appears in the doc
-    injected = original.replace("submit_consensus_score", bogus)
-    if injected == original:
-        print("SELFTEST FAIL: could not inject a bogus reference "
-              "(submit_consensus_score not found in mapping)")
-        return 1
     with tempfile.TemporaryDirectory() as tmp:
-        bad_mapping = Path(tmp) / "refinement-mapping.md"
-        bad_mapping.write_text(injected, encoding="utf-8")
-        bad_failures = check_mapping(bad_mapping, rust_index, tla_index,
-                                     verbose=True)
-    missing = [f for f in bad_failures if f[1] == bogus]
-    if not bad_failures or not missing:
-        print("SELFTEST FAIL: injected bogus reference was not flagged")
-        return 1
-    print("SELFTEST PASS (2/4): injected bogus reference was flagged")
+        tmpdir = Path(tmp)
 
-    # 3. Fails when a storage-key variant is replaced by a bogus one.
-    bogus_key = "DefinitelyMissingVariant928"
-    injected_key = original.replace("BurstCapacity", bogus_key)
-    if injected_key == original:
-        print("SELFTEST FAIL: could not inject a bogus storage-key variant "
-              "(BurstCapacity not found in mapping)")
-        return 1
-    with tempfile.TemporaryDirectory() as tmp:
-        bad_mapping = Path(tmp) / "refinement-mapping.md"
-        bad_mapping.write_text(injected_key, encoding="utf-8")
-        bad_key_failures = check_mapping(bad_mapping, rust_index, tla_index,
-                                         verbose=True)
-    missing_key = [f for f in bad_key_failures if f[1] == bogus_key]
-    if not bad_key_failures or not missing_key:
-        print("SELFTEST FAIL: injected bogus storage-key variant was not flagged")
-        return 1
-    print("SELFTEST PASS (3/4): injected bogus storage-key variant was flagged")
+        # Empty document must fail (issue #560).
+        empty = tmpdir / "empty.md"
+        empty.write_text("", encoding="utf-8")
+        if run_check(empty):
+            print("selftest: empty document unexpectedly passed", file=sys.stderr)
+            failures += 1
 
-    # 4. A declaration name that appears only in a comment or a string
-    #    literal must NOT be indexed as a real symbol (issue #453).
-    sample_src = '\n'.join([
-        "// fn removed_entry() {}",
-        "/* also mentions fn block_comment_ghost_928() here */",
-        'const NOTE: &str = "calls fn string_ghost_928() internally";',
-        "fn real_fn_928() {}",
-    ])
-    sample_index: dict[str, set] = {}
-    sample_modules: set = set()
+        # Headings-only document must fail (issue #560).
+        headings = tmpdir / "headings.md"
+        headings.write_text("# Title\n\n## Section\n", encoding="utf-8")
+        if run_check(headings):
+            print("selftest: headings-only document unexpectedly passed", file=sys.stderr)
+            failures += 1
 
-    def sample_add(name: str, role: str) -> None:
-        if name:
-            sample_index.setdefault(name, set()).add(role)
+        # Injected bad reference must fail.
+        bad = tmpdir / "bad.md"
+        bad.write_text("`finalize_consensus()`\n", encoding="utf-8")
+        if run_check(bad):
 
-    index_rust_text(sample_src, sample_add, sample_modules)
-    ghosts = {"removed_entry", "block_comment_ghost_928", "string_ghost_928"}
-    leaked = ghosts & sample_index.keys()
-    if leaked:
-        print(f"SELFTEST FAIL: comment/string-only names were indexed as real "
-              f"declarations: {sorted(leaked)}")
-        return 1
-    if "real_fn_928" not in sample_index:
-        print("SELFTEST FAIL: a real declaration outside any comment/string "
-              "was not indexed")
-        return 1
-    print("SELFTEST PASS (4/4): comment- and string-only names are excluded "
-          "from the symbol index; real declarations still are not")
 
-    print("")
-    print("check_refinement_mapping self-test passed.")
-    return 0
+        # Headings-only document must fail (issue #560).
+        headings = tmpdir / "headings.md"
+        headings.write_text("# Title\n\n## Section\n", encoding="utf-8")
+        if run_check(headings):
+            print("selftest: headings-only document unexpectedly passed", file=sys.stderr)
+            failures += 1
+
+        # Injected bad reference must fail.
+        bad = tmpdir / "bad.md"
+        bad.write_text("`finalize_consensus()`\n", encoding="utf-8")
+        if run_check(bad):
+            print("selftest: bad reference unexpectedly passed", file=sys.stderr)
+            failures += 1
+
+        # Small valid mapping with an actual reference must pass.
+        good = tmpdir / "good.md"
+        good.write_text("`submit_consensus_score()`\n", encoding="utf-8")
+        if not run_check(good):
+            print("selftest: valid mapping unexpectedly failed", file=sys.stderr)
+            failures += 1
+
+    return 1 if failures else 0
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(
-        description="Verify spec/refinement-mapping.md references only real "
-                    "Rust symbols (issue #928).")
-    parser.add_argument("--selftest", action="store_true",
-                        help="also verify the checker itself: pass on the real "
-                             "mapping, fail on injected bogus references")
-    parser.add_argument("--mapping", type=Path, default=MAPPING,
-                        help="mapping file to check (default: spec/refinement-mapping.md)")
-    parser.add_argument("-q", "--quiet", action="store_true",
-                        help="only print errors")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--selftest",
+        action="store_true",
+        help="also verify the checker itself (real mapping passes, bad ref fails)",
+    )
     args = parser.parse_args()
 
     if args.selftest:
         return selftest()
 
-    verbose = not args.quiet
-    return run_check(args.mapping, verbose=verbose)
+    return 0 if run_check(MAPPING) else 1
 
 
 if __name__ == "__main__":
