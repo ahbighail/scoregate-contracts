@@ -192,7 +192,77 @@ pub fn compare_config_manifests(approved: &Value, observed: &Value) -> Result<Dr
     Ok(DriftReport { status: status.into(), diffs })
 }
 
+/// Scans the raw JSON text for a key that appears more than once at the top
+/// level of the manifest object. `serde_json::Value` cannot represent this:
+/// its object map holds one value per key, so a naive parse silently keeps
+/// whichever occurrence came last while an operator reading the file could
+/// easily believe the first (or any) occurrence is the one in effect. Only
+/// the top level is checked because every `CONFIG_DRIFT_MANIFEST_FIELDS`
+/// entry is a flat scalar field; manifests have no nested objects.
+fn find_duplicate_top_level_key(raw: &str) -> Option<String> {
+    let mut depth: i32 = 0;
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut chars = raw.char_indices().peekable();
+
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '"' => {
+                let start = i + 1;
+                let mut end = start;
+                let mut escaped = false;
+                while let Some(&(j, cc)) = chars.peek() {
+                    if escaped {
+                        escaped = false;
+                        chars.next();
+                        end = j + cc.len_utf8();
+                        continue;
+                    }
+                    if cc == '\\' {
+                        escaped = true;
+                        chars.next();
+                        end = j + cc.len_utf8();
+                        continue;
+                    }
+                    if cc == '"' {
+                        chars.next();
+                        break;
+                    }
+                    chars.next();
+                    end = j + cc.len_utf8();
+                }
+
+                if depth == 1 {
+                    let mut lookahead = chars.clone();
+                    let mut is_key = false;
+                    while let Some(&(_, nc)) = lookahead.peek() {
+                        if nc.is_whitespace() {
+                            lookahead.next();
+                            continue;
+                        }
+                        is_key = nc == ':';
+                        break;
+                    }
+                    if is_key {
+                        let key = raw[start..end].replace("\\\"", "\"").replace("\\\\", "\\");
+                        if !seen.insert(key.clone()) {
+                            return Some(key);
+                        }
+                    }
+                }
+            }
+            '{' | '[' => depth += 1,
+            '}' | ']' => depth -= 1,
+            _ => {}
+        }
+    }
+
+    None
+}
+
 pub fn parse_manifest_json(raw: &str) -> Result<Value> {
+    if let Some(key) = find_duplicate_top_level_key(raw) {
+        bail!("manifest contains duplicate configuration key '{key}'");
+    }
     let value: Value = serde_json::from_str(raw)?;
     if !value.is_object() {
         bail!("manifest must be a JSON object");
@@ -272,6 +342,29 @@ mod tests {
         assert_eq!(report.diffs[0].status, "drift");
         assert_eq!(report.diffs[0].expected, Some(json!(2)));
         assert_eq!(report.diffs[0].observed, Some(json!(99)));
+    }
+
+    #[test]
+    fn parse_manifest_json_rejects_duplicate_top_level_key() {
+        let raw = r#"{"alpha": 1, "beta": 2, "alpha": 3}"#;
+        let err = parse_manifest_json(raw).unwrap_err();
+        assert!(err.to_string().contains("alpha"));
+    }
+
+    #[test]
+    fn parse_manifest_json_accepts_unique_keys() {
+        let raw = r#"{"alpha": 1, "beta": 2}"#;
+        let value = parse_manifest_json(raw).unwrap();
+        assert_eq!(value["alpha"], json!(1));
+        assert_eq!(value["beta"], json!(2));
+    }
+
+    #[test]
+    fn parse_manifest_json_ignores_nested_key_repetition() {
+        // A key name repeated inside a nested object/array is not a
+        // top-level ambiguity and must not be rejected.
+        let raw = r#"{"alpha": {"alpha": 1}, "beta": [{"alpha": 2}]}"#;
+        assert!(parse_manifest_json(raw).is_ok());
     }
 
     #[test]
