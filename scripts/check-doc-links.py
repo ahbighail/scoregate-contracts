@@ -25,9 +25,12 @@ from urllib.parse import unquote
 ROOT = Path(__file__).resolve().parent.parent
 
 # [text](target), [text](<target with spaces>), and optional "title". Images match the same way.
-INLINE_LINK = re.compile(r"\[[^\]]*\]\(\s*(?:<([^>]*)>|([^)\s]*))(?:\s+[\"'][^)]*[\"'])?\s*\)")
+# Bare destinations may contain balanced parentheses, e.g. guide(v2).md.
+INLINE_LINK = re.compile(
+    r"\[[^\]]*\]\(\s*(?:<([^>]*)>|((?:[^()\s]|\([^()\s]*\))+))(?:\s+[\"'][^)]*[\"'])?\s*\)"
+)
 # [label]: target
-REFERENCE_LINK = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*(?:<([^>]*)>|(\S+))", re.MULTILINE)
+REFERENCE_LINK = re.compile(r"^[ \t]{0,3}\[[^\]]+\]:\s*(?:<([^>]*)>|(\S+))", re.MULTILINE)
 SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 INLINE_CODE = re.compile(r"`+[^`\n]*`+")
 ATX_HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$")
@@ -48,10 +51,33 @@ def markdown_files(args):
 
 
 def strip_code(text):
-    """Blank out inline code and lines marked `link-check: ignore`, keeping line numbers."""
+    """Blank out inline code and lines marked `link-check: ignore`, keeping line numbers.
+
+    Backtick delimiters are tracked across lines so a code span that wraps onto a following
+    line is masked too. Masked characters are replaced with spaces (newlines are kept) so
+    source positions and line numbers stay accurate.
+    """
+    chars = list(text)
+    open_len = 0
+    for match in BACKTICKS.finditer(text):
+        run = len(match.group(0))
+        if open_len == 0:
+            open_len = run
+        elif run == open_len:
+            open_len = 0
+        else:
+            continue
+        for i in range(match.start(), match.end()):
+            chars[i] = " "
+    # Mask any unclosed trailing code span as well.
+    if open_len:
+        for i in range(len(chars)):
+            if chars[i] == "`":
+                chars[i] = " "
+    masked = "".join(chars)
     return "\n".join(
-        "" if "link-check: ignore" in line else INLINE_CODE.sub("", line)
-        for line in text.splitlines()
+        "" if "link-check: ignore" in line else line
+        for line in masked.splitlines()
     )
 
 
@@ -60,7 +86,8 @@ def targets(text):
         for match in INLINE_LINK.finditer(line):
             yield line_no, match.group(1) or match.group(2)
     for match in REFERENCE_LINK.finditer(text):
-        yield text.count("\n", 0, match.start()) + 1, match.group(1) or match.group(2)
+        label_start = match.start() + len(match.group(0)) - len(match.group(0).lstrip(" \t"))
+        yield text.count("\n", 0, label_start) + 1, match.group(1) or match.group(2)
 
 
 def slugify(heading):
