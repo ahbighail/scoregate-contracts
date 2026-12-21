@@ -345,7 +345,7 @@ def main():
                 covered_invariants += 1
             for t in test_ids:
                 all_test_ids.add(t)
-            invariants_out.append({
+            processed_invariants.append({
                 "invariant_id": inv_id,
                 "description": description,
                 "verified": verified,
