@@ -135,6 +135,11 @@ enum Commands {
         /// from off-chain data or collected from the contract).
         #[arg(short = 'i', long)]
         input: Option<PathBuf>,
+        /// Allow overwriting an existing file at `output`. Without this, writing to a path that
+        /// already exists fails rather than silently replacing a populated backup with a template
+        /// or a different export.
+        #[arg(long)]
+        replace: bool,
     },
 
     /// Reconcile two snapshot files and produce a diff report.
@@ -216,7 +221,9 @@ fn main() -> Result<ExitCode> {
             ledger_seq,
             timestamp,
         )?,
-        Commands::Export { output, input } => cmd_export(&output, input.as_deref())?,
+        Commands::Export { output, input, replace } => {
+            cmd_export(&output, input.as_deref(), replace)?
+        }
         Commands::Reconcile { snapshot_a, snapshot_b, output, strict } => {
             let all_match = cmd_reconcile(&snapshot_a, &snapshot_b, &output)?;
             if strict && !all_match {
@@ -264,7 +271,41 @@ fn cmd_snapshot(
     Ok(())
 }
 
-fn cmd_export(output: &PathBuf, input: Option<&Path>) -> Result<()> {
+/// Writes `content` to `output`. Without `replace`, this uses exclusive creation so an existing
+/// file at `output` (e.g. a populated backup) is never silently clobbered — the caller must pass
+/// `--replace` to overwrite it on purpose. Issue #508: previously this was an unconditional
+/// `fs::write`, so re-running `export` with no `--input` in an incident directory could erase a
+/// real backup with an empty `[]` template.
+fn write_export_output(output: &PathBuf, content: &str, replace: bool) -> Result<()> {
+    if replace {
+        fs::write(output, content)
+            .with_context(|| format!("Failed to write export to {}", output.display()))?;
+        return Ok(());
+    }
+
+    use std::fs::OpenOptions;
+    use std::io::Write;
+
+    match OpenOptions::new().write(true).create_new(true).open(output) {
+        Ok(mut file) => {
+            file.write_all(content.as_bytes())
+                .with_context(|| format!("Failed to write export to {}", output.display()))?;
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail!(
+                "{} already exists. Re-run with --replace to overwrite an existing export \
+                 on purpose (this will discard whatever is currently at that path).",
+                output.display()
+            )
+        }
+        Err(e) => {
+            Err(e).with_context(|| format!("Failed to create {}", output.display()))
+        }
+    }
+}
+
+fn cmd_export(output: &PathBuf, input: Option<&Path>, replace: bool) -> Result<()> {
     if let Some(input_path) = input {
         // Read existing export data from a JSON file
         let content = fs::read_to_string(input_path)
@@ -273,14 +314,12 @@ fn cmd_export(output: &PathBuf, input: Option<&Path>) -> Result<()> {
         let entries: Vec<ExportableScoreEntry> = serde_json::from_str(&content)
             .context("Export file is not a valid JSON array of ExportableScoreEntry")?;
         eprintln!("Loaded {} entries from {}", entries.len(), input_path.display());
-        fs::write(output, &content)
-            .with_context(|| format!("Failed to write export to {}", output.display()))?;
+        write_export_output(output, &content, replace)?;
         eprintln!("Export written to {} ({} entries)", output.display(), entries.len());
     } else {
         // Generate a minimal template
         let template = r#"[]"#;
-        fs::write(output, template)
-            .with_context(|| format!("Failed to write export to {}", output.display()))?;
+        write_export_output(output, template, replace)?;
         eprintln!(
             "Empty export created at {}. Populate it with data from \
              the contract's export_all_scores_paginated function.",
@@ -321,10 +360,52 @@ fn validate_root(name: &str, root: &str, snapshot_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Canonical path of `path` if it exists, or the canonicalized parent directory joined with the
+/// file name if it doesn't yet (`std::fs::canonicalize` fails on a path that doesn't exist, which
+/// is the common case for a fresh report `output` path). Used to detect filesystem aliases
+/// (symlinks, `..` traversal, differently-spelled relative paths to the same file) that a plain
+/// string/path comparison would miss.
+fn canonical_or_parent(path: &Path) -> Result<PathBuf> {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return Ok(canon);
+    }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .with_context(|| format!("{} has no file name component", path.display()))?;
+    let canon_parent = fs::canonicalize(parent)
+        .with_context(|| format!("Failed to resolve parent directory of {}", path.display()))?;
+    Ok(canon_parent.join(file_name))
+}
+
+/// Refuses to proceed if `output` is a filesystem alias of either input snapshot. Issue #507:
+/// `reconcile` used to accept any `output` path with no check at all, so a typo or a reused path
+/// could overwrite one of the two inputs it had just read — destroying the original evidence
+/// needed to repeat the reconciliation later, even though the in-memory report for *this* run
+/// would still have been correct.
+fn check_output_not_alias(snapshot_a: &Path, snapshot_b: &Path, output: &Path) -> Result<()> {
+    let canon_output = canonical_or_parent(output)?;
+    for (label, input) in [("snapshot_a", snapshot_a), ("snapshot_b", snapshot_b)] {
+        let canon_input = canonical_or_parent(input)?;
+        if canon_output == canon_input {
+            bail!(
+                "output path {} resolves to the same file as {} ({}); refusing to overwrite a \
+                 source snapshot. Choose a different --output path.",
+                output.display(),
+                label,
+                input.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Compares two snapshots and writes the report. Returns whether every root and the entry count
 /// match, so the caller can decide whether a difference is a failure; the report is written either
 /// way. Unreadable, malformed, or non-hex-root snapshots are an error.
 fn cmd_reconcile(snapshot_a: &PathBuf, snapshot_b: &PathBuf, output: &PathBuf) -> Result<bool> {
+    check_output_not_alias(snapshot_a, snapshot_b, output)?;
+
     let snap_a: StateSnapshot = load_snapshot(snapshot_a)?;
     let snap_b: StateSnapshot = load_snapshot(snapshot_b)?;
 
