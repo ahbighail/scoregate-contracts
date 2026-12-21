@@ -141,11 +141,18 @@ pub fn compute_static_memory(segments: &[(u64, u64)]) -> u64 {
 }
 
 /// Convert static memory bytes to WASM pages (64 KiB each), rounding up.
+///
+/// Divides and takes the remainder instead of adding `page_size - 1` before dividing, so a byte
+/// count near `u64::MAX` (which `compute_static_memory` can return via `saturating_add`) does not
+/// overflow the addition and panic under the workspace's release-mode overflow checks (#504).
 pub fn static_memory_pages(bytes: u64) -> u64 {
-    if bytes == 0 {
-        0
+    const PAGE_SIZE: u64 = 65536;
+    let quotient = bytes / PAGE_SIZE;
+    let remainder = bytes % PAGE_SIZE;
+    if remainder > 0 {
+        quotient.saturating_add(1)
     } else {
-        (bytes + 65535) / 65536
+        quotient
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]

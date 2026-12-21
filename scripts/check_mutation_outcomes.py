@@ -76,8 +76,15 @@ def load(path):
         counts[summary] += 1
         if summary in ("MissedMutant", "Timeout"):
             survivors.append((summary, describe(scenario)))
-    if sum(counts.values()) == 0:
-        raise RunFailure("%s lists no mutants" % path)
+    judged = counts["CaughtMutant"] + counts["MissedMutant"] + counts["Timeout"]
+    if judged == 0:
+        # Unviable mutants (e.g. ones that don't type-check) were never run against the test
+        # suite, so they are not evidence the tests can detect changed behaviour. A report with
+        # only Unviable outcomes must not pass as if something had actually been judged (#506).
+        raise RunFailure(
+            "%s lists no judged mutants (%d Unviable, 0 Caught/Missed/Timeout)"
+            % (path, counts["Unviable"])
+        )
     return counts, survivors
 
 

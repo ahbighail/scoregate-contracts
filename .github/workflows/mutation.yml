@@ -101,7 +101,7 @@ jobs:
               --file src/verkle.rs \
               --file src/governance_actions.rs \
               --timeout 300 \
-              --output ../../../mutants-report-${{ matrix.shard }} \
+              --output "$GITHUB_WORKSPACE/mutants-report-${{ matrix.shard }}" \
               -- -- "$FILTER"
           else
             "$GITHUB_WORKSPACE/scripts/run-mutation-shard.sh" \
@@ -109,7 +109,7 @@ jobs:
               --file src/verkle.rs \
               --file src/governance_actions.rs \
               --timeout 300 \
-              --output ../../../mutants-report-${{ matrix.shard }}
+              --output "$GITHUB_WORKSPACE/mutants-report-${{ matrix.shard }}"
           fi
         working-directory: contracts/scoregate-score
 

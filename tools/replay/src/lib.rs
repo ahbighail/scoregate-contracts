@@ -88,6 +88,29 @@ fn value_problem(field: &str, value: Option<&Value>, side: &str) -> Option<Drift
     })
 }
 
+/// Extract `value` as the unsigned integer it represents, whether written as a JSON number or a
+/// string of ASCII digits, without going through a lossy floating-point conversion. Returns `None`
+/// for anything else (including `paused`'s boolean), so callers fall back to direct equality there.
+fn as_canonical_u64(value: &Value) -> Option<u64> {
+    match value {
+        Value::Number(number) => number.as_u64(),
+        Value::String(text) => text.parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+/// Whether `left` and `right` represent the same manifest value, treating an unsigned integer
+/// written as a JSON number and the same value written as a digit string as identical (#503).
+fn values_match(left: &Value, right: &Value) -> bool {
+    if left == right {
+        return true;
+    }
+    match (as_canonical_u64(left), as_canonical_u64(right)) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    }
+}
+
 pub fn compare_config_manifests(approved: &Value, observed: &Value) -> Result<DriftReport> {
     let approved =
         approved.as_object().ok_or_else(|| anyhow!("approved manifest must be a JSON object"))?;
@@ -127,7 +150,7 @@ pub fn compare_config_manifests(approved: &Value, observed: &Value) -> Result<Dr
         diffs.extend(value_problem(field, actual, "observed"));
 
         match (expected, actual) {
-            (Some(left), Some(right)) if left != right => diffs.push(DriftDiffEntry {
+            (Some(left), Some(right)) if !values_match(left, right) => diffs.push(DriftDiffEntry {
                 field: (*field).into(),
                 status: "drift".into(),
                 expected: Some(left.clone()),
@@ -249,5 +272,28 @@ mod tests {
         assert_eq!(report.diffs[0].status, "drift");
         assert_eq!(report.diffs[0].expected, Some(json!(2)));
         assert_eq!(report.diffs[0].observed, Some(json!(99)));
+    }
+
+    #[test]
+    fn digit_string_and_equal_json_number_do_not_drift() {
+        let approved = build_manifest(&[("alpha", json!("42")), ("beta", json!(2))]);
+        let observed = build_manifest(&[("alpha", json!(42)), ("beta", json!("2"))]);
+
+        let report = compare_config_manifests(&approved, &observed).unwrap();
+
+        assert_eq!(report.status, "ok");
+        assert!(report.diffs.is_empty());
+    }
+
+    #[test]
+    fn digit_string_and_different_json_number_still_drift() {
+        let approved = build_manifest(&[("alpha", json!("42"))]);
+        let observed = build_manifest(&[("alpha", json!(43))]);
+
+        let report = compare_config_manifests(&approved, &observed).unwrap();
+
+        assert_eq!(report.status, "drifted");
+        assert_eq!(report.diffs.len(), 1);
+        assert_eq!(report.diffs[0].status, "drift");
     }
 }
