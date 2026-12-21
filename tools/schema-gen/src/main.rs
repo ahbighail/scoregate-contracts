@@ -311,6 +311,31 @@ fn write_if_changed(path: &Path, contents: &str) -> Result<bool> {
     }
 }
 
+/// In check mode: return true (changed) if the file differs from `contents`
+/// without writing.  In regeneration mode: delegate to `write_if_changed`.
+fn sync_artifact(path: &Path, contents: &str, check: bool) -> Result<bool> {
+    if check {
+        match std::fs::read_to_string(path) {
+            Ok(existing) => Ok(existing != contents),
+            Err(_) => Ok(true),
+        }
+    } else {
+        write_if_changed(path, contents)
+    }
+}
+
+fn print_usage() {
+    println!(
+        "schema-gen — generate cross-repo bindings from the Soroban contract-spec\n\n\
+         Emits JSON Schema, TypeScript, and Python (Pydantic) artifacts for:\n\
+         - RiskScore\n\
+         - AggregateRiskScore  (issue #274)\n\
+         - ScoreSubmission     (issue #274)\n\
+         - BatchAttestation    (issue #274)\n\n\
+         USAGE:\n    schema-gen [OPTIONS]\n\n\
+         OPTIONS:\n    --wasm <path>   Read specs from a built/deployed contract W
+}
+
 fn print_usage() {
     println!(
         "schema-gen — generate cross-repo bindings from the Soroban contract-spec\n\n\

@@ -1,3 +1,7 @@
+// The analysis modules are part of the library, so `cargo build` and `cargo test -p replay --lib`
+// compile them and run their tests. A syntax error in either file now fails the ordinary build.
+pub mod determinism;
+pub mod wasm_analysis;
 use anyhow::{anyhow, bail, Result};
 use scoregate_score::CONFIG_DRIFT_MANIFEST_FIELDS;
 use serde::{Deserialize, Serialize};
@@ -6,11 +10,6 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-
-// The analysis modules are part of the library, so `cargo build` and `cargo test -p replay --lib`
-// compile them and run their tests. A syntax error in either file now fails the ordinary build.
-pub mod determinism;
-pub mod wasm_analysis;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriftDiffEntry {

@@ -272,7 +272,7 @@ pub fn json_schema_type(type_: &ScSpecTypeDef) -> Value {
     match type_ {
         ScSpecTypeDef::Val => json!({}),
         ScSpecTypeDef::Bool => json!({ "type": "boolean" }),
-        ScSpecTypeDef::Void => json!({}),
+        ScSpecTypeDef::Void => json!({ "type": "null" }),
         ScSpecTypeDef::Error => json!({ "type": "integer" }),
         ScSpecTypeDef::U32
         | ScSpecTypeDef::U64
@@ -323,6 +323,21 @@ fn with_risk_range(field: &str, mut schema: Value) -> Value {
     schema
 }
 
+/// Return the canonical schema filename for the given struct name, used to
+/// derive the `$id` in the generated JSON Schema document.
+///
+/// Falls back to `"{name}.schema.json"` for any name not in the well-known
+/// set so the function remains useful when new types are added.
+pub fn schema_filename_for(struct_name: &str) -> String {
+    match struct_name {
+        RISK_SCORE_NAME => SCHEMA_FILE.to_string(),
+        AGGREGATE_RISK_SCORE_NAME => AGGREGATE_RISK_SCORE_SCHEMA_FILE.to_string(),
+        SCORE_SUBMISSION_NAME => SCORE_SUBMISSION_SCHEMA_FILE.to_string(),
+        BATCH_ATTESTATION_NAME => BATCH_ATTESTATION_SCHEMA_FILE.to_string(),
+        other => format!("{}.schema.json", other.to_lowercase()),
+    }
+}
+
 /// Convert a Soroban UDT struct spec entry into a JSON Schema (draft-07)
 /// document preserving contract-spec (/XDR) field order — the alphabetical
 /// ordering the `#[contracttype]` derive emits, which is what on-chain
@@ -336,18 +351,20 @@ pub fn struct_to_json_schema(struct_: &ScSpecUdtStructV0) -> Value {
         properties.insert(name.clone(), schema);
         required.push(name);
     }
+    let struct_name = xdr_str(&struct_.name);
+    let schema_filename = schema_filename_for(&struct_name);
+    let mut defs_inner = serde_json::Map::new();
+    defs_inner.insert(struct_name.clone(), json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": properties,
+        "required": required,
+    }));
     let mut root = json!({
         "$schema": "http://json-schema.org/draft-07/schema#",
-        "$id": "https://scoregate.dev/schemas/risk_score.schema.json",
-        "title": xdr_str(&struct_.name),
-        "$defs": {
-            xdr_str(&struct_.name): {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": properties,
-                "required": required,
-            }
-        }
+        "$id": format!("https://scoregate.dev/schemas/{schema_filename}"),
+        "title": struct_name,
+        "$defs": defs_inner,
     });
     let doc = xdr_str(&struct_.doc);
     if !doc.is_empty() {
@@ -676,6 +693,26 @@ mod tests {
         assert_eq!(schema["title"], "RiskScore");
     }
 
+    // #521: each struct's $id must point to its own canonical filename.
+    #[test]
+    fn risk_score_schema_id_points_to_its_own_file() {
+        let schema = struct_to_json_schema(&native());
+        assert_eq!(
+            schema["$id"],
+            "https://scoregate.dev/schemas/risk_score.schema.json",
+            "RiskScore $id must remain stable"
+        );
+    }
+
+    // #522: Void fields must carry {"type":"null"} in JSON Schema.
+    #[test]
+    fn void_json_schema_type_is_null() {
+        let schema = json_schema_type(&ScSpecTypeDef::Void);
+        assert_eq!(schema["type"], "null", "Void must map to JSON Schema null");
+        // Must impose a restriction: the empty object {} would match anything.
+        assert!(!schema.as_object().map(|o| o.is_empty()).unwrap_or(true));
+    }
+
     #[test]
     fn pydantic_bool_flags_use_strict_bool() {
         let struct_ = native();
@@ -997,6 +1034,33 @@ mod tests_extended {
             );
             assert_eq!(schema["title"], *name, "{name}: JSON Schema title must match");
         }
+    }
+
+    // #521: every type's $id must name its own canonical file, not the
+    // RiskScore file.
+    #[test]
+    fn all_four_schema_ids_are_distinct_and_canonical() {
+        let cases = [
+            (native_risk_score_struct().unwrap(), "risk_score.schema.json"),
+            (native_aggregate(), "aggregate_risk_score.schema.json"),
+            (native_submission(), "score_submission.schema.json"),
+            (native_attestation(), "batch_attestation.schema.json"),
+        ];
+        let mut ids: Vec<String> = Vec::new();
+        for (s, expected_file) in &cases {
+            let schema = struct_to_json_schema(s);
+            let id = schema["$id"].as_str().expect("$id must be a string").to_owned();
+            assert!(
+                id.ends_with(expected_file),
+                "$id `{id}` must end with `{expected_file}`"
+            );
+            ids.push(id);
+        }
+        // Verify all four $id values are distinct.
+        let mut unique = ids.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), 4, "all four $id values must be distinct");
     }
 
     /// WASM extraction for each new type returns a bail error (not a panic)
