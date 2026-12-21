@@ -13,6 +13,9 @@ use soroban_sdk::{
 };
 use std::collections::BTreeSet;
 use std::fs;
+use std::fs::OpenOptions;
+use std::io;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub const FORMAT_VERSION: u32 = 1;
@@ -824,10 +827,32 @@ where
 fn persist_failure(campaign: &Campaign) -> Result<PathBuf> {
     let directory = PathBuf::from("target/invocation-fuzzer/failures");
     fs::create_dir_all(&directory).with_context(|| format!("creating {}", directory.display()))?;
-    let path = directory.join(format!("seed-{}.json", campaign.seed));
     let bytes = serde_json::to_vec_pretty(campaign).context("encoding minimized failure")?;
-    fs::write(&path, bytes).with_context(|| format!("writing {}", path.display()))?;
-    Ok(path)
+
+    // Campaigns can legitimately share a seed (e.g. a deliberate fixed-seed replay) while
+    // producing different generated operation sequences and different failures. Never
+    // truncate an existing counterexample artifact: probe seed-{seed}.json, then
+    // seed-{seed}-1.json, seed-{seed}-2.json, ... using an atomic create-new write so a
+    // concurrent run can't race us into overwriting its file either.
+    let mut candidate = directory.join(format!("seed-{}.json", campaign.seed));
+    let mut suffix = 0u64;
+    loop {
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                suffix += 1;
+                candidate = directory.join(format!("seed-{}-{}.json", campaign.seed, suffix));
+                continue;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("creating {}", candidate.display()));
+            }
+        };
+        file.write_all(&bytes).with_context(|| format!("writing {}", candidate.display()))?;
+        break;
+    }
+
+    Ok(candidate)
 }
 
 #[cfg(test)]
