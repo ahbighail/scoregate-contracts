@@ -239,16 +239,32 @@ echo ""
 
 # ── 3. Pending upgrade check ───────────────────────────
 log "3. Pending upgrade check"
+# get_pending_upgrade returns the pending upgrade when one exists and fails with the documented
+# empty-state contract error when none is pending. Only that contract error means "no pending
+# upgrade"; any other failure (RPC outage, transport error, unexpected output) is a failed check so
+# an operator cannot miss a proposal during an outage.
 if [ "$DRY_RUN" = true ]; then
   plan_check "No unexpected pending upgrade" "dry-run: get_pending_upgrade not called"
 else
-  PENDING_UPGRADE=$(invoke_contract get_pending_upgrade 2>/dev/null || echo "NO_PENDING_UPGRADE")
-  if [ "$PENDING_UPGRADE" = "NO_PENDING_UPGRADE" ] || [ -z "$PENDING_UPGRADE" ]; then
+  PENDING_UPGRADE_OUT=$(soroban contract invoke \
+    --id "$CONTRACT_ID" \
+    --source "$ADMIN_IDENTITY" \
+    --network "$NETWORK" \
+    -- \
+    get_pending_upgrade 2>&1) && PENDING_UPGRADE_OK=true || PENDING_UPGRADE_OK=false
+  if [ "$PENDING_UPGRADE_OK" = true ]; then
+    if [ -z "$PENDING_UPGRADE_OUT" ]; then
+      check "No unexpected pending upgrade" "true"
+    else
+      WARN=$((WARN + 1))
+      log "  WARN: Pending upgrade exists — may be intentional (governance review): $PENDING_UPGRADE_OUT"
+    fi
+  elif printf '%s' "$PENDING_UPGRADE_OUT" | grep -qE 'NoPendingUpgrade|no pending upgrade'; then
     check "No unexpected pending upgrade" "true"
   else
-    WARN=$((WARN + 1))
-    log "  WARN: Pending upgrade exists — may be intentional (governance review): $PENDING_UPGRADE"
+    fail_check "Pending upgrade query" "get_pending_upgrade failed: $PENDING_UPGRADE_OUT"
   fi
+fi
 fi
 
 echo ""
@@ -285,8 +301,6 @@ else
     else
       check "Service signing threshold is attainable" "$READ_VALUE of $DISTINCT_SIGNERS"
     fi
-  fi
-fi
   fi
 fi
 

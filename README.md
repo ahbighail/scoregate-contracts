@@ -877,3 +877,6 @@ Contributions are welcome. ScoreGate is an open-source public good built for the
 
 <!-- handsoff-issue-575 -->
 - #575: Reject unrepresentable asset symbols before replay host allocation
+
+<!-- handsoff-issue-577 -->
+- #577: Report malformed contract specification text without panicking

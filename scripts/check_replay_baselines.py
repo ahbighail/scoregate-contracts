@@ -131,6 +131,37 @@ def collect(problems):
     return result
 
 
+def diff_section(expected, actual):
+    """Return a structured diff keyed by fixture and field or scenario entry."""
+    diff = {}
+    for section in sorted(set(expected) | set(actual)):
+        exp_section = expected.get(section)
+        act_section = actual.get(section)
+        if exp_section == act_section:
+            continue
+        if isinstance(exp_section, dict) and isinstance(act_section, dict):
+            section_diff = {}
+            for key in sorted(set(exp_section) | set(act_section)):
+                exp_value = exp_section.get(key)
+                act_value = act_section.get(key)
+                if exp_value == act_value:
+                    continue
+                if isinstance(exp_value, dict) and isinstance(act_value, dict):
+                    field_diff = {}
+                    for field in sorted(set(exp_value) | set(act_value)):
+                        if exp_value.get(field) != act_value.get(field):
+                            field_diff[field] = {"expected": exp_value.get(field), "actual": act_value.get(field)}
+                    if field_diff:
+                        section_diff[key] = field_diff
+                else:
+                    section_diff[key] = {"expected": exp_value, "actual": act_value}
+            if section_diff:
+                diff[section] = section_diff
+        else:
+            diff[section] = {"expected": exp_section, "actual": act_section}
+    return diff
+
+
 def main():
     problems = []
     actual = collect(problems)
@@ -149,10 +180,8 @@ def main():
         with open(BASELINE, encoding="utf-8") as handle:
             expected = json.load(handle)
         if expected != actual:
-            for key in sorted(set(expected) | set(actual)):
-                if expected.get(key) != actual.get(key):
-                    problems.append("%s differs from the baseline:\n    expected %s\n    actual   %s" % (
-                        key, json.dumps(expected.get(key), sort_keys=True), json.dumps(actual.get(key), sort_keys=True)))
+            diff = diff_section(expected, actual)
+            problems.append("baseline differs:\n" + json.dumps(diff, indent=2, sort_keys=True))
     if problems:
         print("Replay regression FAILED:\n  " + "\n  ".join(problems), file=sys.stderr)
         return 1
