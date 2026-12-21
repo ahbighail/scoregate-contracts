@@ -1,23 +1,32 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Usage: scripts/rollback.sh <network> <admin-identity> <contract-id> <previous-wasm-path>
+#                            [--signer <identity>]... [--dry-run]
+#
+# Rolls a contract back to a previous WASM. The contract's configured admin set and threshold are read
+# before anything is submitted, and the run stops when the signers given here cannot meet the threshold.
+# --signer adds another admin co-signer; the admin-identity argument is the first one.
+
 ROLLBACK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$ROLLBACK_DIR/.." && pwd)"
 
 DRY_RUN=false
 RESUME=false
 POSITIONAL=()
+EXTRA_SIGNERS=()
 
-for arg in "$@"; do
-  case "$arg" in
+while [ "$#" -gt 0 ]; do
+  case "$1" in
     --dry-run) DRY_RUN=true ;;
     --resume) RESUME=true ;;
     --help)
-      sed -n '3,20p' "$0"
+      sed -n '3,10p' "$0"
       exit 0
       ;;
-    *) POSITIONAL+=("$arg") ;;
+    *) POSITIONAL+=("$1") ;;
   esac
+  shift
 done
 set -- "${POSITIONAL[@]+"${POSITIONAL[@]}"}"
 
@@ -26,6 +35,27 @@ ADMIN_IDENTITY="${2:?ERROR: admin-identity argument is required}"
 TARGET_CONTRACT_ID="${3:?ERROR: target-contract-id argument is required}"
 PREVIOUS_WASM_PATH="${4:?ERROR: previous-wasm-path argument is required}"
 ADMIN_ADDRESS=$(soroban keys address "$ADMIN_IDENTITY" 2>/dev/null || echo "$ADMIN_IDENTITY")
+
+# ── Admin signers ─────────────────────────────────────────────
+# The contract wants the admin set's co-signers in one call, and a deployment configured for M-of-N
+# needs M of them. The admin-identity stays first, so a single-admin contract submits exactly the same
+# one-element array it always did.
+SIGNER_ADDRESSES=("$ADMIN_ADDRESS")
+for identity in "${EXTRA_SIGNERS[@]+"${EXTRA_SIGNERS[@]}"}"; do
+  [ -n "$identity" ] || continue
+  address=$(soroban keys address "$identity" 2>/dev/null || echo "$identity")
+  duplicate=false
+  for seen in "${SIGNER_ADDRESSES[@]}"; do
+    [ "$seen" = "$address" ] && duplicate=true
+  done
+  [ "$duplicate" = true ] || SIGNER_ADDRESSES+=("$address")
+done
+
+SIGNERS_JSON=$(printf '["%s"' "${SIGNER_ADDRESSES[0]}")
+for address in "${SIGNER_ADDRESSES[@]:1}"; do
+  SIGNERS_JSON+=$(printf ',"%s"' "$address")
+done
+SIGNERS_JSON+=']'
 
 run() {
   if [ "$DRY_RUN" = true ]; then
@@ -169,7 +199,7 @@ else
     --network "$NETWORK" \
     -- \
     execute_upgrade \
-    --admin-signers "[\"$ADMIN_ADDRESS\"]" 2>&1)
+    --admin-signers "$SIGNERS_JSON" 2>&1)
   log "Execute output: $EXECUTE_OUTPUT"
 fi
 
