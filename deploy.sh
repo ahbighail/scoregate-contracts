@@ -206,6 +206,15 @@ load_manifest() {
     value="$(trim "${line#*=}")"
     value="$(strip_quotes "$value")"
 
+    case "$seen_entries" in
+      *"|${key}:"*)
+        first_line="${seen_entries#*|${key}:}"
+        first_line="${first_line%%|*}"
+        die "duplicate manifest key '$key' in $MANIFEST_PATH: first declared on line $first_line, repeated on line $line_no"
+        ;;
+    esac
+    seen_entries="${seen_entries}|${key}:${line_no}|"
+
     case "$key" in
       SCHEMA_VERSION) parsed_schema_version="$value" ;;
       NETWORK_ALIAS) parsed_network_alias="$value" ;;

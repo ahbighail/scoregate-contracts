@@ -9,12 +9,14 @@ use std::collections::HashMap;
 pub type WasmAnalysisResult<T> = Result<T, WasmAnalysisError>;
 
 /// WASM analysis errors
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WasmAnalysisError {
     /// Invalid binary format
     InvalidBinary { reason: String },
     /// Module not found
     ModuleNotFound { name: String },
+    /// Duplicate module name in inventory
+    DuplicateModule { side: String, name: String },
     /// Size calculation failed
     SizeCalculationFailed { reason: String },
 }
@@ -27,6 +29,9 @@ impl std::fmt::Display for WasmAnalysisError {
             }
             WasmAnalysisError::ModuleNotFound { name } => {
                 write!(f, "Module not found: {}", name)
+            }
+            WasmAnalysisError::DuplicateModule { side, name } => {
+                write!(f, "Duplicate module name '{}' in {} inventory", name, side)
             }
             WasmAnalysisError::SizeCalculationFailed { reason } => {
                 write!(f, "Size calculation failed: {}", reason)
@@ -383,5 +388,73 @@ mod tests {
         let current = WasmBinaryAnalysis::new(400);
         let comparison = compare_binaries(previous, current).expect("decrease fits in i64");
         assert_eq!(comparison.total_difference_bytes, -600);
+    }
+
+    #[test]
+    fn test_compare_binaries_rejects_duplicate_previous_modules() {
+        let mut prev_a = WasmBinaryAnalysis::new(300);
+        prev_a.add_module("score", 100, SizeCategory::Core);
+        prev_a.add_module("score", 200, SizeCategory::Core);
+
+        let mut prev_b = WasmBinaryAnalysis::new(300);
+        prev_b.add_module("score", 200, SizeCategory::Core);
+        prev_b.add_module("score", 100, SizeCategory::Core);
+
+        let mut curr = WasmBinaryAnalysis::new(300);
+        curr.add_module("score", 300, SizeCategory::Core);
+
+        let err_a = compare_binaries(prev_a, curr.clone()).unwrap_err();
+        let err_b = compare_binaries(prev_b, curr).unwrap_err();
+        assert_eq!(err_a, err_b);
+        assert_eq!(
+            err_a,
+            WasmAnalysisError::DuplicateModule {
+                side: "previous".to_string(),
+                name: "score".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_compare_binaries_rejects_duplicate_current_modules() {
+        let mut prev = WasmBinaryAnalysis::new(300);
+        prev.add_module("score", 300, SizeCategory::Core);
+
+        let mut curr_a = WasmBinaryAnalysis::new(350);
+        curr_a.add_module("score", 150, SizeCategory::Core);
+        curr_a.add_module("score", 200, SizeCategory::Core);
+
+        let mut curr_b = WasmBinaryAnalysis::new(350);
+        curr_b.add_module("score", 200, SizeCategory::Core);
+        curr_b.add_module("score", 150, SizeCategory::Core);
+
+        let err_a = compare_binaries(prev.clone(), curr_a).unwrap_err();
+        let err_b = compare_binaries(prev, curr_b).unwrap_err();
+        assert_eq!(err_a, err_b);
+        assert_eq!(
+            err_a,
+            WasmAnalysisError::DuplicateModule {
+                side: "current".to_string(),
+                name: "score".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_compare_binaries_unambiguous_preserves_totals() {
+        let mut prev = WasmBinaryAnalysis::new(800);
+        prev.add_module("score", 500, SizeCategory::Core);
+        prev.add_module("validator", 300, SizeCategory::Feature);
+
+        let mut curr = WasmBinaryAnalysis::new(850);
+        curr.add_module("score", 550, SizeCategory::Core);
+        curr.add_module("validator", 300, SizeCategory::Feature);
+
+        let comparison = compare_binaries(prev, curr).unwrap();
+        assert_eq!(comparison.previous.total_size, 800);
+        assert_eq!(comparison.current.total_size, 850);
+        assert_eq!(comparison.total_difference_bytes, 50);
+        assert_eq!(comparison.regressions.len(), 1);
+        assert_eq!(comparison.regressions[0].name, "score");
     }
 }
