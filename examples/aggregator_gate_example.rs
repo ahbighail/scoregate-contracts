@@ -13,15 +13,40 @@
 //! is risky" apart from "the risk oracle is currently unavailable" — two
 //! situations that usually call for different handling.
 //!
+//! ## Known limitation: no post-call signal exists (issue #455)
+//!
+//! An earlier version of this example tried to distinguish the two cases by
+//! snapshotting `get_last_shard_failure()` before and after calling
+//! `query_risk_gate`, on the theory that a shard-transport failure would
+//! change that marker. That no longer works: per `#60` in
+//! `scoregate-aggregator`, a *read* query must not write storage, so every
+//! shard-transport failure inside `query_risk_gate` (and its siblings) is now
+//! reported only as a diagnostic `sh_fail` *event*, never as a
+//! `LastShardFailure` storage write. `get_last_shard_failure()` is therefore
+//! always `None` after any `query_risk_gate` call, the before/after
+//! comparison can never observe a change, and the dead branch it fed never
+//! actually triggers. Events aren't readable by a calling contract within the
+//! same invocation, so there is currently **no signal `query_risk_gate`'s
+//! caller can query** that distinguishes "a healthy shard voted no" from "a
+//! shard was unreachable."
+//!
+//! The one case this example *can* still detect reliably is `get_shards()`
+//! returning empty — nothing is registered to consult at all, which is a
+//! real, directly-observable precondition rather than an inference from a
+//! stale marker. Beyond that, this example honestly collapses every
+//! post-call `false` to `UserHighRisk`, per the pattern below, rather than
+//! presenting a fake `AggregatorUnavailable` branch that can never fire.
+//! Integrators who need to distinguish transport failure from a genuine
+//! verdict should watch the aggregator's `sh_fail` events out-of-band (e.g.
+//! via an indexer) rather than relying on `query_risk_gate`'s return value.
+//!
 //! ## The pattern
 //!
 //! 1. `get_shards()` empty => nothing is configured to consult at all, so
 //!    treat this as **unavailable**, not as a rejection.
-//! 2. Snapshot `get_last_shard_failure()` *before* calling `query_risk_gate`,
-//!    call the gate, then read it again *after*. If it changed, this exact
-//!    call is what caused a new shard failure, so the `false` reflects an
-//!    unhealthy/unreachable shard rather than a genuine risk verdict.
-//! 3. Otherwise, a `false` result is a genuine, risk-based rejection.
+//! 2. Otherwise, call `query_risk_gate`. A `false` result is treated as a
+//!    risk-based rejection — see the limitation above for why it cannot
+//!    currently be split further.
 //!
 //! ## Recommended fallback policy: fail closed
 //!
@@ -52,12 +77,17 @@ use soroban_sdk::{contract, contracterror, contractimpl, Address, Env, Symbol};
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
 pub enum AmmError {
-    /// The aggregator has no shards registered, or the `query_risk_gate`
-    /// call that just ran is what caused a *new* shard failure (per
-    /// `get_last_shard_failure`). Fallback policy applied here: fail closed.
+    /// The aggregator has no shards registered at all. Fallback policy
+    /// applied here: fail closed. (See the module docs, issue #455: this is
+    /// currently the *only* unavailability condition this example can
+    /// reliably detect — a shard-transport failure during `query_risk_gate`
+    /// itself is indistinguishable from a genuine risk rejection.)
     AggregatorUnavailable = 1,
     /// The aggregator's healthy shards agree this wallet does not clear
-    /// `gate_threshold` — a genuine, risk-based rejection.
+    /// `gate_threshold` — or `query_risk_gate` could not get a healthy
+    /// shard to vouch for the wallet (shard transport failure, global
+    /// pause). These two cases cannot currently be told apart from the
+    /// caller's side; see the module docs for why.
     UserHighRisk = 2,
 }
 
@@ -83,21 +113,17 @@ impl AggregatorGatedAmm {
             return Err(AmmError::AggregatorUnavailable);
         }
 
-        // 2. Snapshot the failure marker before the call so we can tell
-        // whether *this* call is what tripped it, versus a stale failure
-        // from some earlier, unrelated query.
-        let failure_before = aggregator.get_last_shard_failure();
-
+        // 2. `query_risk_gate` cannot be split any further from the caller's
+        // side (issue #455): a shard-transport failure and a genuine
+        // risk-based rejection both come back as `false`, with no queryable
+        // signal to tell them apart (see the module docs for why a previous
+        // `get_last_shard_failure()` before/after comparison stopped
+        // working). Every post-call `false` is therefore treated as
+        // `UserHighRisk` rather than presenting a distinction this example
+        // cannot actually make.
         let passes_gate = aggregator.query_risk_gate(&user, &asset_pair, &gate_threshold);
 
         if !passes_gate {
-            let failure_after = aggregator.get_last_shard_failure();
-            if failure_after != failure_before {
-                // This exact call is what caused a new shard failure — the
-                // `false` reflects an unhealthy/unreachable shard, not the
-                // wallet's actual risk. Fallback policy: fail closed.
-                return Err(AmmError::AggregatorUnavailable);
-            }
             return Err(AmmError::UserHighRisk);
         }
 

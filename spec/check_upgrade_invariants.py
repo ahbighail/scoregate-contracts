@@ -6,22 +6,28 @@ upg_live_signers) are independent of the rest of the TLA+ model: the three
 actions that touch them leave all other variables UNCHANGED, and no other
 action reads or writes them. This makes it possible to explore the complete
 reachable state space of that slice exactly, with no bounds other than the
-three-signer domain used in ScoreGate.cfg.
+signer domain configured in ScoreGate.cfg.
 
 Run with: python3 spec/check_upgrade_invariants.py
 
-A non-zero exit code means an invariant was violated in the unmutated model
-or that the mutated model failed to produce the expected counterexample.
+A non-zero exit code means an invariant was violated in the unmutated model,
+that the mutated model failed to produce the expected counterexample, or that
+the checker's signer domain does not match the Signers assignment in
+ScoreGate.cfg.
 """
 
 from __future__ import annotations
 
+import re
 from collections import deque
 from dataclasses import dataclass
 from itertools import combinations
+from pathlib import Path
 from typing import Callable, Iterable
 
 SIGNERS = ("S1", "S2", "S3")
+
+CONFIG_PATH = Path(__file__).with_name("ScoreGate.cfg")
 
 State = tuple[frozenset[str], frozenset[str], frozenset[str]]
 
@@ -32,6 +38,34 @@ class Step:
     signer: str
     before: State
     after: State
+
+
+def load_configured_signers(config_path: Path = CONFIG_PATH) -> tuple[str, ...]:
+    """Read the Signers assignment from the TLC configuration file."""
+    text = config_path.read_text(encoding="utf-8")
+    match = re.search(r"^\s*Signers\s*=\s*\{([^}]*)\}", text, re.MULTILINE)
+    if match is None:
+        raise ValueError(f"no Signers assignment found in {config_path}")
+    signers = tuple(
+        item.strip().strip('"')
+        for item in match.group(1).split(",")
+        if item.strip()
+    )
+    if not signers:
+        raise ValueError(f"empty Signers assignment in {config_path}")
+    return signers
+
+
+def verify_signer_domain(config_path: Path = CONFIG_PATH) -> tuple[str, ...]:
+    """Ensure the checker's SIGNERS tuple matches the TLC configuration."""
+    configured = load_configured_signers(config_path)
+    if set(configured) != set(SIGNERS):
+        raise ValueError(
+            "signer domain mismatch: checker SIGNERS="
+            f"{sorted(SIGNERS)} but {config_path.name} Signers="
+            f"{sorted(configured)}"
+        )
+    return configured
 
 
 def add_upgrade_approval(state: State, signer: str) -> State | None:
@@ -122,6 +156,12 @@ def format_state(state: State) -> str:
 
 
 def main() -> int:
+    try:
+        verify_signer_domain()
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: {exc}")
+        return 1
+
     ok = True
 
     states, steps = explore(clear_on_mutation=True)
@@ -155,7 +195,45 @@ def main() -> int:
             print(f"  {step.action}({step.signer}): {format_state(step.after)}")
 
     print()
-    print("=== Reset-after-mutation property ===")
+    print("=== Reset-after-mutation property (normal model) ===")
+    reset_failures = 0
+    checked_transitions = 0
+    for state in states:
+        for signer in SIGNERS:
+            before_live = state[2]
+            after = mutate_admin_set(state, signer, clear=True)
+            after_live = after[2]
+            if after_live != before_live:
+                checked_transitions += 1
+                if after[0] or after[1]:
+                    reset_failures += 1
+                    print(
+                        f"  reset failure: {format_state(state)} -> "
+                        f"MutateAdminSet({signer}) -> {format_state(after)}"
+                    )
+    print(f"normal-model signer-set-changing transitions checked: {checked_transitions}")
+    print(f"reset failures: {reset_failures}")
+    print("expected: 0 (INV-UPG-3 holds on every reachable signer-set change)")
+    if reset_failures != 0:
+        ok = False
+
+    # Explicit witness: add a signer while approvals exist and assert both
+    # accumulators are empty afterward.
+    witness_before: State = (frozenset({"S1"}), frozenset(SIGNERS), frozenset(SIGNERS))
+    witness_after = mutate_admin_set(witness_before, "S2", clear=True)
+    if witness_after[0] or witness_after[1]:
+        print(
+            "ERROR: adding a signer with existing approvals did not reset "
+            f"accumulators: {format_state(witness_after)}"
+        )
+        ok = False
+    else:
+        print(
+            "witness: adding S2 while approvals exist resets approvals and snapshot: PASS"
+        )
+
+    print()
+    print("=== Reset-after-mutation property (mutated model) ===")
     reset_failures = 0
     for state in mutated:
         for signer in SIGNERS:

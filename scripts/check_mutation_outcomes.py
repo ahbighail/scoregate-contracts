@@ -40,9 +40,13 @@ def find_outcomes(report_dir):
 
 def describe(scenario):
     mutant = scenario.get("Mutant", {}) if isinstance(scenario, dict) else {}
+    if not isinstance(mutant, dict):
+        return "?"
     if mutant.get("name"):
         return str(mutant["name"])
     function = mutant.get("function") or {}
+    if not isinstance(function, dict):
+        function = {}
     parts = [str(mutant.get("file", "?")), str(function.get("function_name", "?"))]
     if mutant.get("replacement"):
         parts.append("-> " + str(mutant["replacement"]))
@@ -61,9 +65,11 @@ def load(path):
     counts = {"CaughtMutant": 0, "MissedMutant": 0, "Timeout": 0, "Unviable": 0}
     survivors = []
     for index, outcome in enumerate(data["outcomes"]):
-        if not isinstance(outcome, dict) or outcome.get("summary") not in KNOWN_SUMMARIES:
+        if not isinstance(outcome, dict):
+            raise RunFailure("outcome %d in %s is not an object" % (index, path))
+        summary = outcome.get("summary")
+        if not isinstance(summary, str) or summary not in KNOWN_SUMMARIES:
             raise RunFailure("outcome %d in %s has an unknown or missing summary" % (index, path))
-        summary = outcome["summary"]
         scenario = outcome.get("scenario")
         if scenario == "Baseline":
             if summary != "Success":
@@ -71,13 +77,26 @@ def load(path):
             continue
         if not isinstance(scenario, dict) or "Mutant" not in scenario:
             raise RunFailure("outcome %d in %s has an unknown scenario" % (index, path))
+        mutant = scenario["Mutant"]
+        if not isinstance(mutant, dict):
+            raise RunFailure("outcome %d in %s has a malformed Mutant record" % (index, path))
+        function = mutant.get("function")
+        if function is not None and not isinstance(function, dict):
+            raise RunFailure("outcome %d in %s has a malformed Mutant function" % (index, path))
         if summary in ("Success", "Failure"):
             raise RunFailure("mutant outcome %d (%s) ended as %s, not a test verdict" % (index, describe(scenario), summary))
         counts[summary] += 1
         if summary in ("MissedMutant", "Timeout"):
             survivors.append((summary, describe(scenario)))
-    if sum(counts.values()) == 0:
-        raise RunFailure("%s lists no mutants" % path)
+    judged = counts["CaughtMutant"] + counts["MissedMutant"] + counts["Timeout"]
+    if judged == 0:
+        # Unviable mutants (e.g. ones that don't type-check) were never run against the test
+        # suite, so they are not evidence the tests can detect changed behaviour. A report with
+        # only Unviable outcomes must not pass as if something had actually been judged (#506).
+        raise RunFailure(
+            "%s lists no judged mutants (%d Unviable, 0 Caught/Missed/Timeout)"
+            % (path, counts["Unviable"])
+        )
     return counts, survivors
 
 

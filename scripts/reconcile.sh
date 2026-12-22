@@ -186,13 +186,30 @@ while IFS= read -r line || [[ -n "$line" ]]; do
     delta=$(( p_score - o_score ))
     abs_delta=${delta#-}
 
+    # Clock-skew tolerance: observations timestamped this many seconds ahead of
+    # the local clock are considered future observations rather than valid ones.
+    # A small tolerance absorbs benign NTP drift without masking genuine issues.
+    CLOCK_SKEW_TOLERANCE_SECS=60
+
     # Check staleness first.
     age=$(( NOW - o_timestamp ))
-    if (( age > MAX_AGE_SECS )); then
+    # Issue #531: detect future timestamps. A negative age (o_timestamp > NOW)
+    # beyond the clock-skew tolerance means the on-chain record was written in the
+    # future relative to this machine's clock. Emit a diagnostic instead of silently
+    # passing the freshness check.
+    skew=$(( o_timestamp - NOW ))
+    if (( skew > CLOCK_SKEW_TOLERANCE_SECS )); then
+      status="future_observation"
+      remediation="verify on-chain clock or ledger sequence; check for clock skew between pipeline and node"
+      MISMATCH=$((MISMATCH + 1))
+    elif (( age > MAX_AGE_SECS )); then
       status="stale"
       remediation="extend TTL via extend_entry_ttls; re-score if outdated"
       STALE=$((STALE + 1))
-    elif (( abs_delta > SCORE_TOLERANCE )); then
+    # Issue #532: compare confidence alongside score delta. Equal scores with
+    # differing confidence values must still produce a mismatch, because the
+    # confidence dimension is part of the canonical pipeline output.
+    elif (( abs_delta > SCORE_TOLERANCE )) || (( o_confidence != p_confidence )); then
       status="mismatch"
       remediation="re-submit pipeline score after override_rate_limit"
       MISMATCH=$((MISMATCH + 1))
@@ -212,12 +229,14 @@ while IFS= read -r line || [[ -n "$line" ]]; do
       --argjson pc      "$p_confidence" \
       --argjson ot      "$o_timestamp" \
       --argjson pt      "$p_timestamp" \
+      --argjson now     "$NOW" \
       --argjson delta   "$delta" \
       --arg remediation "$remediation" \
       '{wallet:$wallet, asset_pair:$pair, status:$status,
         onchain_score:$os, pipeline_score:$ps,
         onchain_confidence:$oc, pipeline_confidence:$pc,
         onchain_timestamp:$ot, pipeline_timestamp:$pt,
+        observed_at:$now,
         delta_score:$delta, remediation:$remediation}')
   fi
 

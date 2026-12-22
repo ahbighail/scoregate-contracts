@@ -59,15 +59,30 @@ except Exception:
         ("composability", "tests/composability"),
     ]
 
+# Validate the expected inventory set derived from workspace metadata.
+expected = {}
+for name, pkg_dir in packages:
+    if name in expected:
+        sys.exit(f"ERROR: Duplicate workspace package '{name}' in metadata")
+    expected[name] = pkg_dir
+
 seen = set()
+missing = []
 for name, pkg_dir in packages:
     cdx_path = os.path.join(pkg_dir, f"{name}.cdx.json")
-    if os.path.isfile(cdx_path):
-        dest_filename = f"{name}.cdx.json"
-        if dest_filename in seen:
-            sys.exit(f"ERROR: Collision detected for destination {dest_filename}")
-        seen.add(dest_filename)
-        shutil.copy2(cdx_path, os.path.join("target/sbom", dest_filename))
+    if not os.path.isfile(cdx_path):
+        missing.append(name)
+        continue
+    dest_filename = f"{name}.cdx.json"
+    if dest_filename in seen:
+        sys.exit(f"ERROR: Collision detected for destination {dest_filename}")
+    seen.add(dest_filename)
+    shutil.copy2(cdx_path, os.path.join("target/sbom", dest_filename))
+
+if missing:
+    for name in missing:
+        print(f"ERROR: missing SBOM inventory for package '{name}'", file=sys.stderr)
+    sys.exit(f"ERROR: {len(missing)} expected package inventory file(s) not generated")
 
 # The released contract's own dependency graph must be present.
 if not os.path.isfile("target/sbom/scoregate-score.cdx.json"):

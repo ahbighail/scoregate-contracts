@@ -213,6 +213,178 @@ impl MockAmm {
         if &configured != admin {
             return Err(MockAmmError::Unauthorized);
         }
-        admin.
+        admin.require_auth();
+        Ok(())
+    }
 
-/* … truncated 7047 chars — edit only what you need near the top … */
+    fn gate_config(env: &Env) -> Result<(Address, u32, u32, FailPolicy, u64, u32), MockAmmError> {
+        let scoregate: Address =
+            env.storage().instance().get(&DataKey::ScoreGate).ok_or(MockAmmError::NotConfigured)?;
+        let gate_threshold: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::GateThreshold)
+            .ok_or(MockAmmError::NotConfigured)?;
+        let min_confidence: u32 =
+            env.storage().instance().get(&DataKey::MinConfidence).unwrap_or(0);
+        let fail_policy: FailPolicy =
+            env.storage().instance().get(&DataKey::FailPolicy).unwrap_or(FailPolicy::FailClosed);
+        let max_staleness_secs: u64 =
+            env.storage().instance().get(&DataKey::MaxStalenessSecs).unwrap_or(604_800);
+        let required_oracle_version: u32 =
+            env.storage().instance().get(&DataKey::RequiredOracleVersion).unwrap_or(0);
+        Ok((
+            scoregate,
+            gate_threshold,
+            min_confidence,
+            fail_policy,
+            max_staleness_secs,
+            required_oracle_version,
+        ))
+    }
+
+    fn allow_on_unavailable(policy: FailPolicy) -> Result<(), MockAmmError> {
+        match policy {
+            FailPolicy::FailOpen => Ok(()),
+            FailPolicy::FailClosed => Err(MockAmmError::OracleUnavailable),
+        }
+    }
+
+    fn oracle_has_expanded_score(env: &Env, oracle: &Address) -> bool {
+        let client = ScoreGateScoreContractClient::new(env, oracle);
+        matches!(client.try_get_version(), Ok(Ok(version)) if version >= 5)
+    }
+
+    /// Attempt a swap for `user` on `asset_pair`. Rejected with
+    /// `HighRiskWallet` whenever ScoreGate's `query_risk_gate` says the
+    /// wallet is not safe — note there is no `try_query_risk_gate` and no
+    /// `?`, since the gate is infallible by design. Callers that need
+    /// freshness guarantees must add their own max-age bound before invoking
+    /// this method.
+    pub fn swap(
+        env: Env,
+        user: Address,
+        asset_pair: Symbol,
+        amount: i128,
+    ) -> Result<(), MockAmmError> {
+        if Self::is_paused(env.clone()) {
+            return Err(MockAmmError::ContractPaused);
+        }
+        if amount <= 0 {
+            return Err(MockAmmError::InvalidAmount);
+        }
+
+        let (scoregate, gate_threshold, _, fail_policy, max_staleness_secs, required_version) =
+            Self::gate_config(&env)?;
+
+        let client = ScoreGateScoreContractClient::new(&env, &scoregate);
+        if required_version > 0 {
+            match client.try_get_contract_version() {
+                Ok(Ok(version)) if version >= required_version => {}
+                Ok(Ok(_)) => return Err(MockAmmError::UnsupportedVersion),
+                _ => return Self::allow_on_unavailable(fail_policy),
+            }
+        }
+        let is_safe = match client.try_query_risk_gate(&user, &asset_pair, &gate_threshold) {
+            Ok(Ok(v)) => v,
+            _ => return Self::allow_on_unavailable(fail_policy),
+        };
+        if !is_safe {
+            return Err(MockAmmError::HighRiskWallet);
+        }
+        // RiskScore gained additional fields in contract version 5. Older
+        // oracles still implement the stable gate surface, but decoding their
+        // smaller RiskScore with the current client would abort in the host.
+        let expanded_score =
+            env.storage().instance().get(&DataKey::ExpandedRiskScore).unwrap_or(false);
+        if expanded_score {
+            // A successful primary gate may have delegated to a configured
+            // failover. In that case the primary has no local score to decode,
+            // and the gate has already enforced the failover freshness window.
+            if let Ok(Ok(score)) = client.try_get_score(&user, &asset_pair) {
+                if env.ledger().timestamp().saturating_sub(score.timestamp) > max_staleness_secs {
+                    return Err(MockAmmError::StaleScore);
+                }
+            }
+        }
+
+        events::swap_executed(&env, &user, &asset_pair, amount);
+        Ok(())
+    }
+
+    /// Provide liquidity for `provider`, gated by ScoreGate risk score and
+    /// confidence. The gate check runs **before** any state changes — no funds
+    /// are moved until the provider clears the oracle. Real deployments should
+    /// also cap score age and respect their own pause state before allowing a
+    /// deposit through.
+    ///
+    /// When no score exists for the provider, the gate fails closed (same as
+    /// `query_risk_gate_with_confidence` returning `false`) and the call is
+    /// rejected with `HighRiskWallet`.
+    pub fn provide_liquidity_gated(
+        env: Env,
+        provider: Address,
+        asset_pair: Symbol,
+        amount: i128,
+    ) -> Result<(), MockAmmError> {
+        if Self::is_paused(env.clone()) {
+            return Err(MockAmmError::ContractPaused);
+        }
+        provider.require_auth();
+        if amount <= 0 {
+            return Err(MockAmmError::InvalidAmount);
+        }
+
+        let (
+            scoregate,
+            gate_threshold,
+            min_confidence,
+            fail_policy,
+            max_staleness_secs,
+            required_version,
+        ) = Self::gate_config(&env)?;
+
+        let client = ScoreGateScoreContractClient::new(&env, &scoregate);
+        if required_version > 0 {
+            match client.try_get_contract_version() {
+                Ok(Ok(version)) if version >= required_version => {}
+                Ok(Ok(_)) => return Err(MockAmmError::UnsupportedVersion),
+                _ => return Self::allow_on_unavailable(fail_policy),
+            }
+        }
+        let is_safe = match client.try_query_risk_gate_with_confidence(
+            &provider,
+            &asset_pair,
+            &gate_threshold,
+            &min_confidence,
+        ) {
+            Ok(Ok(v)) => v,
+            _ => return Self::allow_on_unavailable(fail_policy),
+        };
+        if !is_safe {
+            let expanded_score =
+                env.storage().instance().get(&DataKey::ExpandedRiskScore).unwrap_or(false);
+            if expanded_score {
+                match client.try_get_score(&provider, &asset_pair) {
+                    Ok(Ok(score)) if score.confidence < min_confidence => {
+                        return Err(MockAmmError::LowConfidence);
+                    }
+                    _ => {}
+                }
+            }
+            return Err(MockAmmError::HighRiskWallet);
+        }
+        let expanded_score =
+            env.storage().instance().get(&DataKey::ExpandedRiskScore).unwrap_or(false);
+        if expanded_score {
+            if let Ok(Ok(score)) = client.try_get_score(&provider, &asset_pair) {
+                if env.ledger().timestamp().saturating_sub(score.timestamp) > max_staleness_secs {
+                    return Err(MockAmmError::StaleScore);
+                }
+            }
+        }
+
+        events::liquidity_provided(&env, &provider, &asset_pair, amount);
+        Ok(())
+    }
+}

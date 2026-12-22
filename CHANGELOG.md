@@ -33,6 +33,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Expiry-ordered rent-management index**: The tracked-entry index backing `get_expiring_entries`/`extend_entry_ttls` is now maintained as a queue ordered from least- to most-recently-touched (an entry moves to the back on every write or admin renewal), instead of insertion order. `get_expiring_entries` now stops scanning as soon as it reaches the first not-yet-due entry rather than always walking all `MAX_TRACKED_SCORE_ENTRIES` entries, and no longer needs its O(n²) selection sort since the queue is already in urgency order. Closes #422.
 
 ### Fixed
+- **Rollback honoured only one admin signature**: `scripts/rollback.sh` always submitted a one-element
+  `admin_signers` array built from the resolved admin identity, so a deployment configured for M-of-N
+  admins could not roll back at all. The script now takes repeatable `--signer <identity>` flags, reads
+  `get_admin_threshold` and `get_admin_set` from the contract before submitting anything, and stops with
+  the configured threshold, the signatures it has and the missing admins when the set is short. A
+  one-of-one deployment submits exactly the array it did before. `scripts/rollback.test.sh` covers a
+  two-of-three refusal, a satisfied two-of-three proposal and the unchanged single-admin call against a
+  stubbed `soroban`. Closes #542.
+
 - **Unbounded M-of-N signer lists**: `submit_scores_batch_attested`, `veto_parameter_change` (via `require_service_signers_auth`), and every admin-gated entry point (via `require_admin_auth`) now reject a `signers`/`admin_signers` `Vec<Address>` longer than the current signer-set size with `TooManySigners`, before doing any per-signer storage read or `require_auth` call. Previously an oversized list would loop through the full attacker-supplied length before failing. `TooManySigners` reuses the existing `ServiceSetFull` discriminant — no ABI change. Closes #612.
 
 ### Removed
