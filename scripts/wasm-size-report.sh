@@ -9,6 +9,10 @@ EXPLICIT_WASM=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --top)
+      if [[ $# -lt 2 || ! "$2" =~ ^[1-9][0-9]*$ ]]; then
+        echo "Error: --top requires a positive integer (got: '${2:-}')" >&2
+        exit 1
+      fi
       TOP="$2"
       shift 2
       ;;
@@ -44,6 +48,11 @@ elif [[ ! -f "$WASM_PATH" ]]; then
     echo "Error: Build succeeded but expected output not found at $WASM_PATH" >&2
     exit 1
   fi
+fi
+
+if [[ -n "$OUTPUT" && "$OUTPUT" -ef "$WASM_PATH" ]]; then
+  echo "Error: Output path '$OUTPUT' resolves to the same file as input WASM binary '$WASM_PATH'" >&2
+  exit 1
 fi
 
 if ! command -v twiggy &> /dev/null; then

@@ -109,6 +109,23 @@ pub struct SizeRegression {
     pub severity: RegressionSeverity,
 }
 
+/// Size saving result for a module that shrank or was removed
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SizeSaving {
+    /// Module or feature that shrank or was removed
+    pub name: String,
+    /// Previous size in bytes
+    pub previous_size: u64,
+    /// Current size in bytes (0 if removed)
+    pub current_size: u64,
+    /// Size decrease in bytes
+    pub saved_bytes: u64,
+    /// Percentage decrease
+    pub saved_percent: f64,
+    /// Whether the module was completely removed from the current binary
+    pub removed: bool,
+}
+
 /// Regression severity classification, ordered from least to most severe
 #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq, Ord, PartialOrd)]
 #[serde(rename_all = "snake_case")]
@@ -172,6 +189,8 @@ pub struct WasmBinaryComparison {
     pub total_percentage_change: f64,
     /// Detected regressions
     pub regressions: Vec<SizeRegression>,
+    /// Detected size savings (smaller or removed modules)
+    pub savings: Vec<SizeSaving>,
     /// Major changes requiring review
     pub requires_review: bool,
 }
@@ -274,9 +293,9 @@ pub fn compare_binaries(
         ("feature", &previous.features, &current.features),
     ];
 
-    // Check current modules for regressions
+    // Check current modules for regressions and size reductions
     for module in &current.modules {
-        if let Some(prev_size) = module_map.get(&module.name) {
+        if let Some(prev_size) = prev_map.get(&module.name) {
             if module.bytes > *prev_size {
                 let increase_wide = module.bytes as i128 - *prev_size as i128;
                 let increase_bytes = narrow_delta(increase_wide, &module.name)?;
@@ -293,6 +312,22 @@ pub fn compare_binaries(
                     increase_bytes,
                     increase_percent,
                     severity,
+                });
+            } else if module.bytes < *prev_size {
+                let saved_bytes = *prev_size - module.bytes;
+                let saved_percent = if *prev_size > 0 {
+                    (saved_bytes as f64 / *prev_size as f64) * 100.0
+                } else {
+                    0.0
+                };
+
+                savings.push(SizeSaving {
+                    name: module.name.clone(),
+                    previous_size: *prev_size,
+                    current_size: module.bytes,
+                    saved_bytes,
+                    saved_percent,
+                    removed: false,
                 });
             }
         }
@@ -317,6 +352,7 @@ pub fn compare_binaries(
         total_difference_bytes,
         total_percentage_change,
         regressions,
+        savings,
         requires_review,
     })
 }
