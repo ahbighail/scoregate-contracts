@@ -51,6 +51,23 @@ for entry in "${CONTRACTS[@]}"; do
 
   ACTUAL=$(wc -c < "$WASM_PATH" | tr -d '[:space:]')
 
+  # Reject empty artifacts: a zero-byte placeholder must never pass the size gate.
+  if [[ "$ACTUAL" -eq 0 ]]; then
+    echo "❌ ERROR: $CRATE WASM artifact at $WASM_PATH is empty (0 bytes)."
+    FAIL=1
+    echo ""
+    continue
+  fi
+
+  # Reject non-WASM artifacts by validating the WASM magic header (\0asm).
+  MAGIC=$(head -c 4 "$WASM_PATH" | od -An -tx1 | tr -d ' \n')
+  if [[ "$MAGIC" != "0061736d" ]]; then
+    echo "❌ ERROR: $CRATE artifact at $WASM_PATH is not a valid WASM module (missing \\0asm header)."
+    FAIL=1
+    echo ""
+    continue
+  fi
+
   # Read the explicit documented budget for this contract.
   BUDGET_STR=$(parse_budget "$CRATE")
   if [[ -z "$BUDGET_STR" ]]; then

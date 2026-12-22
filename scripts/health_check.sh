@@ -80,7 +80,10 @@ if UPGRADE_OUTPUT=$(invoke get_pending_upgrade 2>&1); then
   echo "INFO  pending upgrade: $UPGRADE_OUTPUT"
 else
   case "$UPGRADE_OUTPUT" in
-    *NoPendingUpgrade*|*'#13'*)
+    # Match the exact NoPendingUpgrade discriminant only. The delimited patterns
+    # "#13)" and "#13," anchor to the exact error code so that codes sharing the
+    # same numeric prefix (e.g. #130, #131) do not receive the same exemption.
+    *NoPendingUpgrade*|*'#13)'*|*'#13,'*)
       echo "PASS  pending upgrade: none"
       ;;
     *)

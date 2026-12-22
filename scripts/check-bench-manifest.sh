@@ -7,19 +7,22 @@
 # Criterion groups. The reverse is checked too: every entry needs its source file.
 set -euo pipefail
 
-CRATE_DIR="${CRATE_DIR:-contracts/scoregate-score}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+CRATE_DIR="${REPO_ROOT}/contracts/scoregate-score"
 MANIFEST="${CRATE_DIR}/Cargo.toml"
+PYTHON="${PYTHON:-python3}"
 STATUS=0
 
-# Paths (relative to CRATE_DIR) of the Criterion benchmarks, from the sources.
-mapfile -t SOURCES < <(
-  find "${CRATE_DIR}/benches" -maxdepth 1 -name '*.rs' -type f -exec grep -l 'criterion_main!' {} + 2>/dev/null \
-    | sed "s|^${CRATE_DIR}/||" \
-    | sort
-)
+# Names of the Criterion benchmarks, from the sources.
+if ! SOURCES_RAW="$(grep -l 'criterion_main!' "${CRATE_DIR}"/benches/*.rs | xargs -n1 basename | sed 's/\.rs$//' | sort)"; then
+  echo "failed to discover Criterion benchmark sources under ${CRATE_DIR}/benches" >&2
+  exit 1
+fi
+mapfile -t SOURCES <<< "${SOURCES_RAW}"
 
-# Declared [[bench]] entries that disable the default harness, formatted as "name<TAB>path".
-mapfile -t DECLARED < <(
+# Names of the [[bench]] entries that disable the default harness.
+if ! DECLARED_RAW="$(
   awk '
     function emit() {
       if (name != "" && harness == "false") {
@@ -35,7 +38,21 @@ mapfile -t DECLARED < <(
     in_bench && /^harness[[:space:]]*=/ { sub(/^harness[[:space:]]*=[[:space:]]*/, ""); sub(/[[:space:]#].*/, ""); harness = $0 }
     END { emit() }
   ' "${MANIFEST}" | tr -d '\r' | sort
-)
+)"; then
+  echo "failed to discover [[bench]] entries from ${MANIFEST}" >&2
+  exit 1
+fi
+mapfile -t DECLARED <<< "${DECLARED_RAW}"
+
+if [[ "${#SOURCES[@]}" -eq 0 || -z "${SOURCES[0]}" ]]; then
+  echo "discovered zero Criterion benchmark sources under ${CRATE_DIR}/benches; refusing to report success" >&2
+  exit 1
+fi
+
+if [[ "${#DECLARED[@]}" -eq 0 || -z "${DECLARED[0]}" ]]; then
+  echo "discovered zero [[bench]] entries with harness = false in ${MANIFEST}; refusing to report success" >&2
+  exit 1
+fi
 
 DECLARED_PATHS=()
 for entry in ${DECLARED[@]+"${DECLARED[@]}"}; do

@@ -1,88 +1,109 @@
-"""Regression tests for scripts/check-bench-manifest.sh (#587)."""
+"""Regression tests for scripts/check-bench-manifest.sh (#588, #589)."""
 
 import os
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-SCRIPT_PATH = os.path.join(REPO_ROOT, "scripts", "check-bench-manifest.sh")
+SCRIPT_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "check-bench-manifest.sh",
+)
 
 
 class CheckBenchManifestTests(unittest.TestCase):
-    def _run_check(self, crate_dir):
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.crate_dir = Path(self._tmpdir.name)
+        (self.crate_dir / "benches").mkdir()
+
+    def tearDown(self):
+        self._tmpdir.cleanup()
+
+    def _run_checker(self):
         env = os.environ.copy()
-        env["CRATE_DIR"] = crate_dir
+        env["CRATE_DIR"] = str(self.crate_dir)
         return subprocess.run(
             ["bash", SCRIPT_PATH],
-            cwd=REPO_ROOT,
             env=env,
             capture_output=True,
             text=True,
         )
 
-    def test_custom_path_benchmark_passes(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            benches_dir = os.path.join(tmpdir, "benches")
-            os.makedirs(benches_dir)
-            with open(os.path.join(tmpdir, "Cargo.toml"), "w", encoding="utf-8") as handle:
-                handle.write(
-                    '[package]\nname = "demo"\nversion = "0.1.0"\n\n'
-                    '[[bench]]\nname = "throughput"\nharness = false\npath = "benches/measure.rs"\n'
-                )
-            with open(os.path.join(benches_dir, "measure.rs"), "w", encoding="utf-8") as handle:
-                handle.write("criterion_main!(benches);\n")
+    def test_commented_and_string_criterion_main_are_ignored(self):
+        (self.crate_dir / "Cargo.toml").write_text(
+            '[package]\nname = "demo"\nversion = "0.1.0"\n\n'
+            '[[bench]]\nname = "real_bench"\nharness = false\n',
+            encoding="utf-8",
+        )
+        (self.crate_dir / "benches" / "helper.rs").write_text(
+            "// Example: criterion_main!(benches);\n"
+            "/// Doc comment: criterion_main!(benches);\n"
+            "/* Block comment: criterion_main!(benches); */\n"
+            "/* Outer /* nested */ criterion_main!(benches); */\n"
+            'pub const EXAMPLE: &str = "criterion_main!(benches);";\n'
+            'pub const RAW: &str = r#"criterion_main!(benches);"#;\n',
+            encoding="utf-8",
+        )
+        (self.crate_dir / "benches" / "real_bench.rs").write_text(
+            "use criterion::criterion_main;\n"
+            "criterion_main!(benches);\n",
+            encoding="utf-8",
+        )
 
-            result = self._run_check(tmpdir)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("All 1 Criterion benchmarks are declared", result.stdout)
+        res = self._run_checker()
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertIn("All 1 Criterion benchmarks are declared with harness = false.", res.stdout)
 
-    def test_default_and_dot_slash_paths_pass(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            benches_dir = os.path.join(tmpdir, "benches")
-            os.makedirs(benches_dir)
-            with open(os.path.join(tmpdir, "Cargo.toml"), "w", encoding="utf-8") as handle:
-                handle.write(
-                    '[package]\nname = "demo"\nversion = "0.1.0"\n\n'
-                    '[[bench]]\nname = "default_bench"\nharness = false\n\n'
-                    '[[bench]]\nname = "explicit"\nharness = false\npath = "./benches/custom.rs"\n'
-                )
-            with open(os.path.join(benches_dir, "default_bench.rs"), "w", encoding="utf-8") as handle:
-                handle.write("criterion_main!(benches);\n")
-            with open(os.path.join(benches_dir, "custom.rs"), "w", encoding="utf-8") as handle:
-                handle.write("criterion_main!(benches);\n")
+    def test_actual_criterion_main_without_manifest_entry_fails(self):
+        (self.crate_dir / "Cargo.toml").write_text(
+            '[package]\nname = "demo"\nversion = "0.1.0"\n',
+            encoding="utf-8",
+        )
+        (self.crate_dir / "benches" / "undeclared.rs").write_text(
+            "criterion_main!(benches);\n",
+            encoding="utf-8",
+        )
 
-            result = self._run_check(tmpdir)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("All 2 Criterion benchmarks are declared", result.stdout)
+        res = self._run_checker()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("benches/undeclared.rs uses criterion_main!", res.stderr)
 
-    def test_missing_custom_path_source_fails(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            benches_dir = os.path.join(tmpdir, "benches")
-            os.makedirs(benches_dir)
-            with open(os.path.join(tmpdir, "Cargo.toml"), "w", encoding="utf-8") as handle:
-                handle.write(
-                    '[package]\nname = "demo"\nversion = "0.1.0"\n\n'
-                    '[[bench]]\nname = "throughput"\nharness = false\npath = "benches/missing.rs"\n'
-                )
+    def test_indented_toml_with_inline_comments_passes(self):
+        (self.crate_dir / "Cargo.toml").write_text(
+            '[package]\nname = "demo"\nversion = "0.1.0"\n\n'
+            "  [[bench]] # benchmark table\n"
+            '    name = "indented_bench" # bench name\n'
+            "    harness = false # use criterion\n",
+            encoding="utf-8",
+        )
+        (self.crate_dir / "benches" / "indented_bench.rs").write_text(
+            "criterion_main!(benches);\n",
+            encoding="utf-8",
+        )
 
-            result = self._run_check(tmpdir)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("has no benches/missing.rs", result.stderr)
+        res = self._run_checker()
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertIn("All 1 Criterion benchmarks are declared with harness = false.", res.stdout)
 
-    def test_undeclared_criterion_source_fails(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            benches_dir = os.path.join(tmpdir, "benches")
-            os.makedirs(benches_dir)
-            with open(os.path.join(tmpdir, "Cargo.toml"), "w", encoding="utf-8") as handle:
-                handle.write('[package]\nname = "demo"\nversion = "0.1.0"\n')
-            with open(os.path.join(benches_dir, "measure.rs"), "w", encoding="utf-8") as handle:
-                handle.write("criterion_main!(benches);\n")
+    def test_harness_true_still_fails_for_criterion_entry_point(self):
+        (self.crate_dir / "Cargo.toml").write_text(
+            '[package]\nname = "demo"\nversion = "0.1.0"\n\n'
+            "[[bench]]\n"
+            'name = "enabled_harness"\n'
+            "harness = true # default harness\n",
+            encoding="utf-8",
+        )
+        (self.crate_dir / "benches" / "enabled_harness.rs").write_text(
+            "criterion_main!(benches);\n",
+            encoding="utf-8",
+        )
 
-            result = self._run_check(tmpdir)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("benches/measure.rs uses criterion_main!", result.stderr)
+        res = self._run_checker()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("benches/enabled_harness.rs uses criterion_main!", res.stderr)
 
 
 if __name__ == "__main__":
