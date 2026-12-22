@@ -38,7 +38,7 @@ Before deploying to production, release managers must verify:
 cargo test --all --release
 cargo tarpaulin --out Html --output-dir coverage/
 # Verify coverage badge shows >90%
-```yaml
+```
 
 ### Compatibility Checklist
 
@@ -55,6 +55,7 @@ cargo tarpaulin --out Html --output-dir coverage/
 # Compare exported signatures
 cargo doc --no-deps
 diff <(cargo doc old_rev) <(cargo doc new_rev)
+```
 
 #### Event Schema Stability
 
@@ -71,7 +72,7 @@ cargo test event_stability --lib
 
 # Verify correlation ID reproducibility
 cargo test test_audit_replay_correlation_id_linking
-```yaml
+```
 
 #### Storage Compatibility
 
@@ -87,6 +88,7 @@ Provide a mapping of:
 |------------|-----------|--------------|-----------|
 | admin | Address | (new) | - |
 | scores | Map<(Wallet,Pair), Score> | (same) | - |
+```
 
 #### Error Stability
 
@@ -99,7 +101,7 @@ Provide a mapping of:
 ```bash
 # List all error variants
 grep -E "pub enum Error|^    [A-Z][a-zA-Z0-9]+," src/errors.rs
-```yaml
+```
 
 ### Resource Usage Checklist
 
@@ -116,11 +118,12 @@ Complete the resource usage table for each changed function:
 |----------|-----------------|------------|-------------|-------|
 | submit_score | 10 | 50 | 1024 | O(1) |
 | get_score | 2 | 10 | 0 | Read-only |
+```
 
 Benchmarking command:
 ```bash
 cargo +nightly bench --features bench 2>&1 | grep -E "submit_score|get_score"
-```yaml
+```
 
 ## Pre-Deployment Phase (Release Management)
 
@@ -151,6 +154,7 @@ cargo +nightly bench --features bench 2>&1 | grep -E "submit_score|get_score"
 DEPLOYMENT_HASH=$(sha256sum build/scoregate_score.wasm | cut -d' ' -f1)
 echo "Deployment Hash: $DEPLOYMENT_HASH" > DEPLOYMENT.txt
 gpg --sign --armor DEPLOYMENT.txt
+```
 
 Store in: `/deployments/v<VERSION>/DEPLOYMENT.txt.asc`
 
@@ -191,7 +195,7 @@ Store in: `/deployments/v<VERSION>/DEPLOYMENT.txt.asc`
 3. Execute rollback: ...
 4. Verify reverted: ...
 5. Post-incident review: ...
-```yaml
+```
 
 ## Deployment Phase (Network)
 
@@ -212,6 +216,7 @@ cargo test --test '*' -- --ignored --network testnet
 
 # Verify WASM hash
 soroban contract info --network testnet --id <CONTRACT_ID> | grep hash
+```
 
 ### Deployment Safety Checks
 
@@ -254,6 +259,7 @@ Deployment:
 Post-deployment:
   Block Height: 51234582
   Verification: PASSED ✓
+```
 
 ## Post-Deployment Phase
 
@@ -276,15 +282,17 @@ echo "Smoke Test 1: Query admin..."
 soroban contract invoke --network $NETWORK --id $CONTRACT_ID get_admin
 
 echo "Smoke Test 2: Submit score..."
-soroban contract invoke --network $NETWORK --id $CONTRACT_ID submit_score \
-  --wallet <WALLET> --pair "stellar:usdc" --score 50
+soroban contract invoke --network $NETWORK --id $CONTRACT_ID -- submit_score \
+  --signers "[]" --wallet <WALLET> --asset-pair XLM_USDC --score 50 \
+  --benford-flag false --ml-flag false --timestamp "$(date +%s)" \
+  --confidence 80 --model-version 1 --attestation-input null
 
 echo "Smoke Test 3: Read score..."
-soroban contract invoke --network $NETWORK --id $CONTRACT_ID get_score \
-  --wallet <WALLET> --pair "stellar:usdc"
+soroban contract invoke --network $NETWORK --id $CONTRACT_ID -- get_score \
+  --wallet <WALLET> --asset-pair XLM_USDC
 
 echo "✓ All smoke tests passed"
-```yaml
+```
 
 ### Event Audit Checklist
 
@@ -308,6 +316,7 @@ jq -r '.[] | .topics[0] | ascii_downcase' deployment_events.json | sort | uniq -
 jq '.[] | select(.data | contains("Error"))' deployment_events.json
 
 echo "Event audit complete. Review deployment_events.json"
+```
 
 ### Operator Notification Checklist
 
@@ -340,6 +349,7 @@ Rollback Plan: Available if needed
 Contact: @release-team
 
 All systems nominal ✓
+```
 
 ## Post-Deployment Validation (24-48 hours)
 
@@ -395,7 +405,7 @@ Deployment Block: <BLOCK>
 
 Status: APPROVED ✓
 EOF
-```yaml
+```
 
 ### Issue Resolution Checklist
 
@@ -418,8 +428,10 @@ Rollback immediately if:
 
 1. **Stop new transactions** (if possible)
    ```bash
-   # Update contract to reject new requests
-   soroban contract invoke --id <CONTRACT_ID> set_pause_state --paused true
+   # Update contract to reject new requests (the contract exposes `pause`,
+   # not `set_pause_state`)
+   soroban contract invoke --id <CONTRACT_ID> --source <ADMIN_IDENTITY> --network <NETWORK> -- \
+     pause --admin-signers '["<ADMIN_ADDRESS>"]'
    ```
 
 2. **Prepare rollback upgrade**
@@ -427,20 +439,27 @@ Rollback immediately if:
    git checkout v<PREVIOUS_VERSION>
    cargo build --release
    ROLLBACK_HASH=$(sha256sum build/scoregate_score.wasm | cut -d' ' -f1)
+   soroban contract install --wasm build/scoregate_score.wasm --source <ADMIN_IDENTITY> --network <NETWORK>
    ```
 
 3. **Propose rollback**
    ```bash
-   soroban contract invoke --id <CONTRACT_ID> propose_upgrade \
-     --new_wasm_hash $ROLLBACK_HASH \
-     --executable_after <TIMESTAMP + 1_HOUR>
+   # The contract computes its own time-lock internally as
+   # now + get_upgrade_delay() — there is no --executable_after argument.
+   soroban contract invoke --id <CONTRACT_ID> --source <ADMIN_IDENTITY> --network <NETWORK> -- \
+     propose_upgrade \
+     --admin-signers '["<ADMIN_ADDRESS>"]' \
+     --new-wasm-hash $ROLLBACK_HASH
    ```
 
-4. **Collect approvals** (per multi-sig policy)
+4. **Collect approvals** (per multi-sig policy) — check readiness with
+   `soroban contract invoke --id <CONTRACT_ID> --source <ADMIN_IDENTITY> --network <NETWORK> -- get_pending_upgrade`
+   and wait until `executable_after` has passed.
 
 5. **Execute rollback**
    ```bash
-   soroban contract invoke --id <CONTRACT_ID> execute_upgrade
+   soroban contract invoke --id <CONTRACT_ID> --source <ADMIN_IDENTITY> --network <NETWORK> -- \
+     execute_upgrade --admin-signers '["<ADMIN_ADDRESS>"]'
    ```
 
 6. **Verify rollback**
@@ -472,7 +491,6 @@ Signature: _________________
 WASM Hash: _________________
 Block Height: ______________
 Network: ___________________
-```yaml
 
 **For Security Auditor:**
 
@@ -486,7 +504,6 @@ I certify that:
 Name: _____________________
 Date: _____________________
 Signature: _________________
-```yaml
 
 **For Operations Manager:**
 
@@ -500,12 +517,12 @@ I certify that:
 Name: _____________________
 Date: _____________________
 Signature: _________________
-```yaml
 
 ## Deployment Records
 
 All deployment records are stored in `/deployments/` directory:
 
+```
 deployments/
 ├── v1.2.3/
 │   ├── DEPLOYMENT.txt.asc          # Signed deployment hash
@@ -515,7 +532,7 @@ deployments/
 │   ├── audit_events.json            # Complete event stream
 │   ├── AUDIT_REPORT.md              # State audit verification
 │   └── SIGN_OFF.txt                 # Approver signatures
-```yaml
+```
 
 ## See Also
 

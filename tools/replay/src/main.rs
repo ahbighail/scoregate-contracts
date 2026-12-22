@@ -150,27 +150,38 @@ fn build_evidence_bundle(
     }
 }
 
-fn parse_issue_references(args: &[String]) -> Vec<String> {
+fn parse_issue_references(args: &[String]) -> Result<Vec<String>> {
     let mut refs = Vec::new();
     let mut idx = 0usize;
     while idx < args.len() {
         let arg = &args[idx];
         if arg == "--issue-ref" {
-            if let Some(value) = args.get(idx + 1) {
-                refs.push(value.clone());
-                idx += 2;
-                continue;
+            match args.get(idx + 1) {
+                Some(value) if !value.starts_with('-') && !value.is_empty() => {
+                    refs.push(value.clone());
+                    idx += 2;
+                }
+                Some(_) | None => {
+                    anyhow::bail!(
+                        "usage error: `--issue-ref` requires a non-blank value"
+                    );
+                }
             }
         } else if let Some(rest) = arg.strip_prefix("--issue-ref=") {
+            if rest.is_empty() {
+                anyhow::bail!(
+                    "usage error: `--issue-ref=` requires a non-blank value (got `{arg}`)"
+                );
+            }
             refs.push(rest.to_string());
             idx += 1;
-            continue;
+        } else {
+            anyhow::bail!("usage error: unknown replay argument `{arg}`");
         }
-        idx += 1;
     }
     refs.sort();
     refs.dedup();
-    refs
+    Ok(refs)
 }
 
 fn process_snapshot(
@@ -400,7 +411,13 @@ fn main() -> Result<()> {
                 cooldown_secs: 3600,
                 default_score: 50,
             };
-            let issue_references = parse_issue_references(args.get(3..).unwrap_or_default());
+            let issue_references = match parse_issue_references(args.get(3..).unwrap_or_default()) {
+                Ok(refs) => refs,
+                Err(err) => {
+                    eprintln!("{err}");
+                    std::process::exit(EXIT_USAGE);
+                }
+            };
 
             let (n, bundle) =
                 process_snapshot(&path, &env, &client, &config_snapshot, &issue_references)?;
@@ -585,5 +602,59 @@ mod tests {
         assert_eq!(entry.wallet, "GA5ZSEJ7B7");
         assert_eq!(entry.asset_pair, "XLM_USDC");
         assert!(entry.trades.is_none());
+    }
+
+    // #519: parse_issue_references strict validation
+
+    #[test]
+    fn parse_issue_references_accepts_space_form_with_valid_value() {
+        let args = vec!["--issue-ref".to_string(), "ISSUE-42".to_string()];
+        let refs = parse_issue_references(&args).expect("valid --issue-ref should parse");
+        assert_eq!(refs, vec!["ISSUE-42"]);
+    }
+
+    #[test]
+    fn parse_issue_references_accepts_equals_form_with_valid_value() {
+        let args = vec!["--issue-ref=ISSUE-42".to_string()];
+        let refs = parse_issue_references(&args).expect("valid --issue-ref= should parse");
+        assert_eq!(refs, vec!["ISSUE-42"]);
+    }
+
+    #[test]
+    fn parse_issue_references_sorts_and_deduplicates() {
+        let args = vec![
+            "--issue-ref=ISSUE-3".to_string(),
+            "--issue-ref=ISSUE-1".to_string(),
+            "--issue-ref=ISSUE-3".to_string(),
+        ];
+        let refs = parse_issue_references(&args).expect("valid refs should parse");
+        assert_eq!(refs, vec!["ISSUE-1", "ISSUE-3"]);
+    }
+
+    #[test]
+    fn parse_issue_references_rejects_bare_flag_with_no_value() {
+        // Trailing --issue-ref with nothing after it.
+        let args = vec!["--issue-ref".to_string()];
+        assert!(parse_issue_references(&args).is_err(), "bare --issue-ref must be rejected");
+    }
+
+    #[test]
+    fn parse_issue_references_rejects_equals_form_with_empty_value() {
+        let args = vec!["--issue-ref=".to_string()];
+        assert!(parse_issue_references(&args).is_err(), "--issue-ref= with no value must be rejected");
+    }
+
+    #[test]
+    fn parse_issue_references_rejects_unknown_flags() {
+        let args = vec!["--unknown-flag".to_string()];
+        assert!(parse_issue_references(&args).is_err(), "unknown flags must be rejected");
+    }
+
+    #[test]
+    fn parse_issue_references_rejects_flag_followed_by_another_flag() {
+        // --issue-ref followed by another flag: the value would be "--other-flag"
+        // which starts with '-' and is therefore rejected.
+        let args = vec!["--issue-ref".to_string(), "--other-flag".to_string()];
+        assert!(parse_issue_references(&args).is_err(), "--issue-ref followed by a flag must be rejected");
     }
 }

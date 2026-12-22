@@ -6,8 +6,8 @@ Thanks for your interest in improving the ScoreGate on-chain risk score registry
 
 1. Clone the repo and install the toolchain:
    ```bash
-   git clone https://github.com/Ledger-Lenz/scoregate-contract.git
-   cd scoregate-contract
+   git clone https://github.com/hartz0/scoregate-contracts.git
+   cd scoregate-contracts
    rustup target add wasm32-unknown-unknown
    ```
 

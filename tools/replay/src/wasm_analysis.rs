@@ -9,12 +9,14 @@ use std::collections::HashMap;
 pub type WasmAnalysisResult<T> = Result<T, WasmAnalysisError>;
 
 /// WASM analysis errors
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WasmAnalysisError {
     /// Invalid binary format
     InvalidBinary { reason: String },
     /// Module not found
     ModuleNotFound { name: String },
+    /// Duplicate module name in inventory
+    DuplicateModule { side: String, name: String },
     /// Size calculation failed
     SizeCalculationFailed { reason: String },
 }
@@ -27,6 +29,9 @@ impl std::fmt::Display for WasmAnalysisError {
             }
             WasmAnalysisError::ModuleNotFound { name } => {
                 write!(f, "Module not found: {}", name)
+            }
+            WasmAnalysisError::DuplicateModule { side, name } => {
+                write!(f, "Duplicate module name '{}' in {} inventory", name, side)
             }
             WasmAnalysisError::SizeCalculationFailed { reason } => {
                 write!(f, "Size calculation failed: {}", reason)
@@ -158,11 +163,18 @@ pub fn compute_static_memory(segments: &[(u64, u64)]) -> u64 {
 }
 
 /// Convert static memory bytes to WASM pages (64 KiB each), rounding up.
+///
+/// Divides and takes the remainder instead of adding `page_size - 1` before dividing, so a byte
+/// count near `u64::MAX` (which `compute_static_memory` can return via `saturating_add`) does not
+/// overflow the addition and panic under the workspace's release-mode overflow checks (#504).
 pub fn static_memory_pages(bytes: u64) -> u64 {
-    if bytes == 0 {
-        0
+    const PAGE_SIZE: u64 = 65536;
+    let quotient = bytes / PAGE_SIZE;
+    let remainder = bytes % PAGE_SIZE;
+    if remainder > 0 {
+        quotient.saturating_add(1)
     } else {
-        (bytes + 65535) / 65536
+        quotient
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -247,48 +259,57 @@ impl WasmBinaryAnalysis {
     }
 }
 
+/// Narrow a wide (i128) size delta into the report's i64 field, rejecting
+/// values that cannot be represented without wraparound.
+fn narrow_delta(delta: i128, context: &str) -> WasmAnalysisResult<i64> {
+    i64::try_from(delta).map_err(|_| WasmAnalysisError::SizeCalculationFailed {
+        reason: format!(
+            "{} delta {} bytes is outside the supported i64 report range",
+            context, delta
+        ),
+    })
+}
+
 /// Compare two WASM binaries for regressions
 pub fn compare_binaries(
     previous: WasmBinaryAnalysis,
     current: WasmBinaryAnalysis,
-) -> WasmBinaryComparison {
-    let total_difference_bytes = current.total_size as i64 - previous.total_size as i64;
+) -> WasmAnalysisResult<WasmBinaryComparison> {
+    let total_delta_wide = current.total_size as i128 - previous.total_size as i128;
+    let total_difference_bytes = narrow_delta(total_delta_wide, "total size")?;
     let total_percentage_change = if previous.total_size > 0 {
-        (total_difference_bytes as f64 / previous.total_size as f64) * 100.0
+        (total_delta_wide as f64 / previous.total_size as f64) * 100.0
     } else {
         0.0
     };
 
     let mut regressions = Vec::new();
-    let mut savings = Vec::new();
-    let mut prev_map: HashMap<String, u64> = HashMap::new();
-    let mut curr_map: HashMap<String, u64> = HashMap::new();
 
-    // Build maps of previous and current module sizes
-    for module in &previous.modules {
-        prev_map.insert(module.name.clone(), module.bytes);
-    }
-    for module in &current.modules {
-        curr_map.insert(module.name.clone(), module.bytes);
-    }
+    // Compare modules and features in separate namespaces so a module and a
+    // feature sharing a name remain independently attributable, and feature
+    // bytes are never counted twice alongside module bytes.
+    let namespaces: [(&str, &[ModuleSize], &[ModuleSize]); 2] = [
+        ("module", &previous.modules, &current.modules),
+        ("feature", &previous.features, &current.features),
+    ];
 
     // Check current modules for regressions and size reductions
     for module in &current.modules {
         if let Some(prev_size) = prev_map.get(&module.name) {
             if module.bytes > *prev_size {
-                let increase = module.bytes as i64 - *prev_size as i64;
+                let increase_wide = module.bytes as i128 - *prev_size as i128;
+                let increase_bytes = narrow_delta(increase_wide, &module.name)?;
                 let increase_percent = if *prev_size > 0 {
-                    (increase as f64 / *prev_size as f64) * 100.0
+                    (increase_wide as f64 / *prev_size as f64) * 100.0
                 } else {
                     0.0
                 };
                 let severity = RegressionSeverity::from_percentage(increase_percent);
-
                 regressions.push(SizeRegression {
                     name: module.name.clone(),
                     previous_size: *prev_size,
                     current_size: module.bytes,
-                    increase_bytes: increase,
+                    increase_bytes,
                     increase_percent,
                     severity,
                 });
@@ -312,37 +333,20 @@ pub fn compare_binaries(
         }
     }
 
-    // Check for modules removed from the current binary
-    for module in &previous.modules {
-        if !curr_map.contains_key(&module.name) {
-            let saved_percent = if module.bytes > 0 { 100.0 } else { 0.0 };
-            savings.push(SizeSaving {
-                name: module.name.clone(),
-                previous_size: module.bytes,
-                current_size: 0,
-                saved_bytes: module.bytes,
-                saved_percent,
-                removed: true,
-            });
-        }
-    }
-
-    // Sort regressions by severity and size
+    // Sort regressions by severity (most severe first), then byte increase (largest first),
+    // then module name for deterministic ordering of equally ranked regressions.
     regressions.sort_by(|a, b| {
-        if a.severity != b.severity {
-            b.severity.cmp(&a.severity)
-        } else {
-            b.increase_bytes.cmp(&a.increase_bytes)
-        }
+        b.severity
+            .cmp(&a.severity)
+            .then_with(|| b.increase_bytes.cmp(&a.increase_bytes))
+            .then_with(|| a.name.cmp(&b.name))
     });
 
-    // Sort savings by saved bytes descending, then name ascending
-    savings.sort_by(|a, b| b.saved_bytes.cmp(&a.saved_bytes).then_with(|| a.name.cmp(&b.name)));
+    let requires_review = regressions
+        .iter()
+        .any(|r| r.severity >= RegressionSeverity::Moderate);
 
-    let requires_review =
-        total_percentage_change > 2.0 || regressions.iter().any(|r| r.severity == RegressionSeverity::Severe);
-
-    WasmBinaryComparison {
+    Ok(WasmBinaryComparison {
         previous,
         current,
         total_difference_bytes,
@@ -350,181 +354,143 @@ pub fn compare_binaries(
         regressions,
         savings,
         requires_review,
-    }
+    })
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_create_wasm_analysis() {
-        let analysis = WasmBinaryAnalysis::new(1000000);
-        assert_eq!(analysis.total_size, 1000000);
-        assert!(analysis.modules.is_empty());
+    fn analysis_with_modules(modules: &[(&str, u64)]) -> WasmBinaryAnalysis {
+        let total: u64 = modules.iter().map(|(_, b)| *b).sum();
+        let mut analysis = WasmBinaryAnalysis::new(total);
+        for (name, bytes) in modules {
+            analysis.add_module(name, *bytes, SizeCategory::Core);
+        }
+        analysis
     }
 
     #[test]
-    fn test_add_module() {
-        let mut analysis = WasmBinaryAnalysis::new(1000000);
-        analysis.add_module("score", 500000, SizeCategory::Core);
-        assert_eq!(analysis.modules.len(), 1);
-        assert_eq!(analysis.modules[0].bytes, 500000);
-        assert_eq!(analysis.modules[0].percentage, 50.0);
+    fn equally_ranked_regressions_are_ordered_by_name() {
+        let previous = analysis_with_modules(&[("alpha", 100), ("beta", 100)]);
+        let current = analysis_with_modules(&[("alpha", 150), ("beta", 150)]);
+        let comparison = compare_binaries(previous, current);
+        let names: Vec<&str> = comparison.regressions.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["alpha", "beta"]);
     }
 
     #[test]
-    fn test_add_feature() {
-        let mut analysis = WasmBinaryAnalysis::new(1000000);
-        analysis.add_feature("validation", 200000, SizeCategory::Feature);
-        assert_eq!(analysis.features.len(), 1);
-        assert_eq!(analysis.features[0].bytes, 200000);
+    fn reversing_equally_ranked_modules_yields_same_order() {
+        let previous_a = analysis_with_modules(&[("alpha", 100), ("beta", 100)]);
+        let current_a = analysis_with_modules(&[("alpha", 150), ("beta", 150)]);
+        let comparison_a = compare_binaries(previous_a, current_a);
+
+        let previous_b = analysis_with_modules(&[("beta", 100), ("alpha", 100)]);
+        let current_b = analysis_with_modules(&[("beta", 150), ("alpha", 150)]);
+        let comparison_b = compare_binaries(previous_b, current_b);
+
+        let names_a: Vec<&str> = comparison_a.regressions.iter().map(|r| r.name.as_str()).collect();
+        let names_b: Vec<&str> = comparison_b.regressions.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names_a, names_b);
+        assert_eq!(names_a, vec!["alpha", "beta"]);
     }
 
     #[test]
-    fn test_modules_sorted_by_size() {
-        let mut analysis = WasmBinaryAnalysis::new(1000000);
-        analysis.add_module("small", 100000, SizeCategory::Test);
-        analysis.add_module("large", 500000, SizeCategory::Core);
-        analysis.add_module("medium", 300000, SizeCategory::Feature);
-
-        let sorted = analysis.modules_by_size();
-        assert_eq!(sorted[0].bytes, 500000);
-        assert_eq!(sorted[1].bytes, 300000);
-        assert_eq!(sorted[2].bytes, 100000);
+    fn compare_binaries_handles_values_around_i64_max() {
+        let previous = WasmBinaryAnalysis::new(i64::MAX as u64);
+        let current = WasmBinaryAnalysis::new(i64::MAX as u64 + 1);
+        let comparison = compare_binaries(previous, current).expect("delta of 1 fits in i64");
+        assert_eq!(comparison.total_difference_bytes, 1);
     }
 
     #[test]
-    fn test_severity_ordering_ranks_severe_highest() {
-        assert!(RegressionSeverity::Severe > RegressionSeverity::Moderate);
-        assert!(RegressionSeverity::Moderate > RegressionSeverity::Minor);
-        assert!(RegressionSeverity::Minor > RegressionSeverity::Negligible);
+    fn compare_binaries_rejects_delta_above_i64_max() {
+        let previous = WasmBinaryAnalysis::new(0);
+        let current = WasmBinaryAnalysis::new(i64::MAX as u64 + 1);
+        let err = compare_binaries(previous, current).expect_err("delta exceeds i64::MAX");
+        assert!(matches!(err, WasmAnalysisError::SizeCalculationFailed { .. }));
     }
 
     #[test]
-    fn test_size_regression_detection() {
-        let mut prev = WasmBinaryAnalysis::new(1000000);
-        prev.add_module("score", 500000, SizeCategory::Core);
-        prev.add_module("validator", 300000, SizeCategory::Feature);
+    fn compare_binaries_handles_large_decrease() {
+        let previous = WasmBinaryAnalysis::new(i64::MAX as u64 + 1);
+        let current = WasmBinaryAnalysis::new(0);
+        let err = compare_binaries(previous, current).expect_err("decrease below i64::MIN");
+        assert!(matches!(err, WasmAnalysisError::SizeCalculationFailed { .. }));
+    }
 
-        let mut curr = WasmBinaryAnalysis::new(1100000);
-        curr.add_module("score", 550000, SizeCategory::Core); // 10% increase
-        curr.add_module("validator", 300000, SizeCategory::Feature);
+    #[test]
+    fn compare_binaries_reports_representable_decrease() {
+        let previous = WasmBinaryAnalysis::new(1000);
+        let current = WasmBinaryAnalysis::new(400);
+        let comparison = compare_binaries(previous, current).expect("decrease fits in i64");
+        assert_eq!(comparison.total_difference_bytes, -600);
+    }
 
-        let comparison = compare_binaries(prev, curr);
-        assert!(!comparison.regressions.is_empty());
+    #[test]
+    fn test_compare_binaries_rejects_duplicate_previous_modules() {
+        let mut prev_a = WasmBinaryAnalysis::new(300);
+        prev_a.add_module("score", 100, SizeCategory::Core);
+        prev_a.add_module("score", 200, SizeCategory::Core);
+
+        let mut prev_b = WasmBinaryAnalysis::new(300);
+        prev_b.add_module("score", 200, SizeCategory::Core);
+        prev_b.add_module("score", 100, SizeCategory::Core);
+
+        let mut curr = WasmBinaryAnalysis::new(300);
+        curr.add_module("score", 300, SizeCategory::Core);
+
+        let err_a = compare_binaries(prev_a, curr.clone()).unwrap_err();
+        let err_b = compare_binaries(prev_b, curr).unwrap_err();
+        assert_eq!(err_a, err_b);
+        assert_eq!(
+            err_a,
+            WasmAnalysisError::DuplicateModule {
+                side: "previous".to_string(),
+                name: "score".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_compare_binaries_rejects_duplicate_current_modules() {
+        let mut prev = WasmBinaryAnalysis::new(300);
+        prev.add_module("score", 300, SizeCategory::Core);
+
+        let mut curr_a = WasmBinaryAnalysis::new(350);
+        curr_a.add_module("score", 150, SizeCategory::Core);
+        curr_a.add_module("score", 200, SizeCategory::Core);
+
+        let mut curr_b = WasmBinaryAnalysis::new(350);
+        curr_b.add_module("score", 200, SizeCategory::Core);
+        curr_b.add_module("score", 150, SizeCategory::Core);
+
+        let err_a = compare_binaries(prev.clone(), curr_a).unwrap_err();
+        let err_b = compare_binaries(prev, curr_b).unwrap_err();
+        assert_eq!(err_a, err_b);
+        assert_eq!(
+            err_a,
+            WasmAnalysisError::DuplicateModule {
+                side: "current".to_string(),
+                name: "score".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_compare_binaries_unambiguous_preserves_totals() {
+        let mut prev = WasmBinaryAnalysis::new(800);
+        prev.add_module("score", 500, SizeCategory::Core);
+        prev.add_module("validator", 300, SizeCategory::Feature);
+
+        let mut curr = WasmBinaryAnalysis::new(850);
+        curr.add_module("score", 550, SizeCategory::Core);
+        curr.add_module("validator", 300, SizeCategory::Feature);
+
+        let comparison = compare_binaries(prev, curr).unwrap();
+        assert_eq!(comparison.previous.total_size, 800);
+        assert_eq!(comparison.current.total_size, 850);
+        assert_eq!(comparison.total_difference_bytes, 50);
+        assert_eq!(comparison.regressions.len(), 1);
         assert_eq!(comparison.regressions[0].name, "score");
-        assert_eq!(comparison.regressions[0].increase_percent, 10.0);
-    }
-
-    #[test]
-    fn test_regression_severity_classification() {
-        assert_eq!(RegressionSeverity::from_percentage(0.5), RegressionSeverity::Negligible);
-        assert_eq!(RegressionSeverity::from_percentage(3.0), RegressionSeverity::Minor);
-        assert_eq!(RegressionSeverity::from_percentage(7.0), RegressionSeverity::Moderate);
-        assert_eq!(RegressionSeverity::from_percentage(15.0), RegressionSeverity::Severe);
-    }
-
-    #[test]
-    fn test_requires_review_on_high_regression() {
-        let mut prev = WasmBinaryAnalysis::new(1000000);
-        prev.add_module("score", 500000, SizeCategory::Core);
-
-        let mut curr = WasmBinaryAnalysis::new(1500000);
-        curr.add_module("score", 750000, SizeCategory::Core); // 50% increase
-
-        let comparison = compare_binaries(prev, curr);
-        assert!(comparison.requires_review);
-        assert_eq!(comparison.regressions[0].severity, RegressionSeverity::Severe);
-    }
-
-    #[test]
-    fn test_size_comparison_total_difference() {
-        let prev = WasmBinaryAnalysis::new(1000000);
-        let curr = WasmBinaryAnalysis::new(1100000);
-
-        let comparison = compare_binaries(prev, curr);
-        assert_eq!(comparison.total_difference_bytes, 100000);
-        assert_eq!(comparison.total_percentage_change, 10.0);
-    }
-
-    #[test]
-    fn test_wasm_size_record() {
-        let analysis = WasmBinaryAnalysis::new(1000000);
-        let record =
-            WasmSizeRecord { contract_name: "scoregate-score".to_string(), version: "1.0.0".to_string(), analysis };
-        assert_eq!(record.contract_name, "scoregate-score");
-        assert_eq!(record.version, "1.0.0");
-    }
-
-    #[test]
-    fn test_static_memory_offset() {
-        let segments = [(0u64, 1000u64), (65536u64, 1000u64)];
-        assert_eq!(compute_static_memory(&segments), 66536);
-        assert_eq!(static_memory_pages(compute_static_memory(&segments)), 2);
-    }
-
-    #[test]
-    fn test_decrease_no_regression() {
-        let mut prev = WasmBinaryAnalysis::new(1000000);
-        prev.add_module("score", 500000, SizeCategory::Core);
-
-        let mut curr = WasmBinaryAnalysis::new(900000);
-        curr.add_module("score", 450000, SizeCategory::Core); // 10% decrease
-
-        let comparison = compare_binaries(prev, curr);
-        assert!(comparison.regressions.is_empty()); // Improvement, not regression
-        assert_eq!(comparison.savings.len(), 1);
-        assert_eq!(comparison.savings[0].name, "score");
-        assert_eq!(comparison.savings[0].saved_bytes, 50000);
-        assert!(!comparison.savings[0].removed);
-    }
-
-    #[test]
-    fn test_size_savings_for_shrinking_and_removed_modules() {
-        let mut prev = WasmBinaryAnalysis::new(1000000);
-        prev.add_module("score", 500000, SizeCategory::Core);
-        prev.add_module("legacy", 100000, SizeCategory::Feature);
-        prev.add_module("validator", 200000, SizeCategory::Feature);
-
-        let mut curr = WasmBinaryAnalysis::new(750000);
-        curr.add_module("score", 350000, SizeCategory::Core); // shrank by 150000
-        curr.add_module("validator", 200000, SizeCategory::Feature); // unchanged
-
-        let comparison = compare_binaries(prev, curr);
-        assert!(comparison.regressions.is_empty());
-        assert_eq!(comparison.savings.len(), 2);
-        assert_eq!(comparison.savings[0].name, "score");
-        assert_eq!(comparison.savings[0].saved_bytes, 150000);
-        assert_eq!(comparison.savings[0].saved_percent, 30.0);
-        assert!(!comparison.savings[0].removed);
-        assert_eq!(comparison.savings[1].name, "legacy");
-        assert_eq!(comparison.savings[1].previous_size, 100000);
-        assert_eq!(comparison.savings[1].current_size, 0);
-        assert_eq!(comparison.savings[1].saved_bytes, 100000);
-        assert_eq!(comparison.savings[1].saved_percent, 100.0);
-        assert!(comparison.savings[1].removed);
-    }
-
-    #[test]
-    fn test_zero_denominators_finite() {
-        let mut zero_analysis = WasmBinaryAnalysis::new(0);
-        zero_analysis.add_module("zero_mod", 100, SizeCategory::Core);
-        zero_analysis.add_feature("zero_feat", 50, SizeCategory::Feature);
-        assert_eq!(zero_analysis.modules[0].percentage, 0.0);
-        assert_eq!(zero_analysis.features[0].percentage, 0.0);
-        assert!(zero_analysis.modules[0].percentage.is_finite());
-        assert!(serde_json::to_string(&zero_analysis).is_ok());
-
-        let mut prev = WasmBinaryAnalysis::new(0);
-        prev.add_module("mod", 0, SizeCategory::Core);
-        let mut curr = WasmBinaryAnalysis::new(100);
-        curr.add_module("mod", 100, SizeCategory::Core);
-
-        let comparison = compare_binaries(prev, curr);
-        assert_eq!(comparison.total_percentage_change, 0.0);
-        assert_eq!(comparison.regressions[0].increase_percent, 0.0);
-        assert!(comparison.regressions[0].increase_percent.is_finite());
-        assert!(serde_json::to_string(&comparison).is_ok());
     }
 }

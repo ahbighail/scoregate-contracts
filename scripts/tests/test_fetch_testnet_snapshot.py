@@ -47,13 +47,20 @@ class _FixtureHandler(http.server.BaseHTTPRequestHandler):
             request = {}
         mode = self.server.mode
 
+        # The real exporter (fetch_testnet_snapshot.py:91) nests the
+        # continuation cursor at params.pagination.cursor, not params.cursor.
+        # Reading the wrong field here always sees a falsy cursor, so every
+        # page looks like the first request and multi-page scenarios can't
+        # actually distinguish successive pages.
+        cursor = request.get("params", {}).get("pagination", {}).get("cursor")
+        self.server.requested_cursors.append(cursor)
+
         if mode == "stall":
             # Never respond; hold the connection until the client gives up.
             time.sleep(self.server.stall_seconds)
             return
 
         if mode == "error_after_partial":
-            cursor = request.get("params", {}).get("cursor")
             if cursor:
                 self._send_json({"error": {"message": "boom"}}, status=500)
                 return
@@ -65,7 +72,6 @@ class _FixtureHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if mode == "many_pages":
-            cursor = request.get("params", {}).get("cursor")
             index = int(cursor) if cursor else 0
             events = [{"id": index * 10 + i} for i in range(10)]
             self._send_json({"result": {"events": events, "cursor": str(index + 1)}})
@@ -82,6 +88,11 @@ def _start_server(mode, stall_seconds=5.0):
     server = _FixtureServer(("127.0.0.1", 0), _FixtureHandler)
     server.mode = mode
     server.stall_seconds = stall_seconds
+    # Populated by _FixtureHandler.do_POST with each request's real
+    # pagination cursor, so tests can assert the exporter actually
+    # requested distinct cursors across pages instead of the fixture
+    # just happening to return different data.
+    server.requested_cursors = []
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server
@@ -121,6 +132,17 @@ class FetchEventsBoundedTests(unittest.TestCase):
         events, truncated = _unpack(result)
         self.assertTrue(truncated, "page ceiling must report truncation")
         self.assertLessEqual(len(events), 30)
+
+    def test_many_pages_requests_distinct_cursors(self):
+        # Guards against the fixture reading the wrong request field and
+        # silently re-serving the same page for every request regardless
+        # of the cursor the exporter actually sent.
+        url = self._url("many_pages")
+        server = self._servers[-1]
+        self.module.fetch_events(url, max_pages=3, timeout=2.0)
+        seen = server.requested_cursors
+        self.assertGreater(len(seen), 1, "expected more than one page to be requested")
+        self.assertEqual(len(seen), len(set(seen)), f"cursors were not distinct: {seen}")
 
     def test_many_pages_respects_record_ceiling(self):
         url = self._url("many_pages")

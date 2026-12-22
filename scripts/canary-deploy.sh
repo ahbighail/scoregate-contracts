@@ -27,8 +27,27 @@ SERVICE_IDENTITY="${4:-$ADMIN_IDENTITY}"
 WASM_PATH="$PROJECT_ROOT/target/wasm32-unknown-unknown/release/scoregate_score.wasm"
 OPTIMIZED_WASM_PATH="$PROJECT_ROOT/target/wasm32-unknown-unknown/release/scoregate_score.optimized.wasm"
 
-CONTRACT_ID_FILE="$PROJECT_ROOT/.canary-$(echo "$NETWORK" | tr '[:lower:]' '[:upper:]').cid"
-LOG_FILE="$PROJECT_ROOT/.canary-$(echo "$NETWORK" | tr '[:lower:]' '[:upper:]').log"
+UPPER_NETWORK="$(echo "$NETWORK" | tr '[:lower:]' '[:upper:]')"
+CONTRACT_ID_FILE="$PROJECT_ROOT/.canary-${UPPER_NETWORK}.cid"
+CANDIDATE_CONTRACT_ID_FILE="${CONTRACT_ID_FILE}.candidate"
+LOG_FILE="$PROJECT_ROOT/.canary-${UPPER_NETWORK}.log"
+
+record_candidate_id() {
+  local candidate_id="$1"
+  local tmp_cid
+  tmp_cid=$(mktemp "${CANDIDATE_CONTRACT_ID_FILE}.tmp.XXXXXX")
+  printf '%s\n' "$candidate_id" > "$tmp_cid"
+  mv -f "$tmp_cid" "$CANDIDATE_CONTRACT_ID_FILE"
+}
+
+promote_canary_id() {
+  local verified_id="$1"
+  local tmp_cid
+  tmp_cid=$(mktemp "${CONTRACT_ID_FILE}.tmp.XXXXXX")
+  printf '%s\n' "$verified_id" > "$tmp_cid"
+  mv -f "$tmp_cid" "$CONTRACT_ID_FILE"
+  rm -f "$CANDIDATE_CONTRACT_ID_FILE"
+}
 
 run() {
   if [ "$DRY_RUN" = true ]; then
@@ -74,7 +93,7 @@ fi
 log "Canary WASM SHA-256: $CANARY_WASM_HASH"
 
 # ── Deploy canary ─────────────────────────────────────────────────────
-log "Deploying canary to $NETWORK"
+log "Deploying canary candidate to $NETWORK"
 if [ "$DRY_RUN" = true ]; then
   CANARY_CONTRACT_ID="<CANARY_CONTRACT_ID_PLACEHOLDER>"
   echo "[dry-run] soroban contract deploy --wasm $OPTIMIZED_WASM_PATH --source $ADMIN_IDENTITY --network $NETWORK"
@@ -83,11 +102,16 @@ else
     --wasm "$OPTIMIZED_WASM_PATH" \
     --source "$ADMIN_IDENTITY" \
     --network "$NETWORK")
+  if [ -z "$CANARY_CONTRACT_ID" ]; then
+    log "ERROR: Canary deployment returned an empty contract ID — verified canary ID was not updated."
+    exit 1
+  fi
 fi
 
-log "Canary contract deployed: $CANARY_CONTRACT_ID"
+log "Canary candidate contract deployed: $CANARY_CONTRACT_ID"
 if [ "$DRY_RUN" != true ]; then
-  echo "$CANARY_CONTRACT_ID" > "$CONTRACT_ID_FILE"
+  record_candidate_id "$CANARY_CONTRACT_ID"
+  log "Canary candidate ID recorded at: $CANDIDATE_CONTRACT_ID_FILE (pending verification; $CONTRACT_ID_FILE unchanged)"
 fi
 
 # ── Initialize canary ─────────────────────────────────────────────────
@@ -99,14 +123,17 @@ else
 fi
 
 log "Initializing canary contract (admin=$ADMIN_ADDRESS, service=$SERVICE_ADDRESS)"
-run soroban contract invoke \
+if ! run soroban contract invoke \
   --id "$CANARY_CONTRACT_ID" \
   --source "$ADMIN_IDENTITY" \
   --network "$NETWORK" \
   -- \
   initialize \
   --admin "$ADMIN_ADDRESS" \
-  --service "$SERVICE_ADDRESS"
+  --service "$SERVICE_ADDRESS"; then
+  log "ERROR: Canary initialization failed for candidate $CANARY_CONTRACT_ID — verified canary ID was not updated."
+  exit 1
+fi
 
 # ── Canary verification ──────────────────────────────────────────────
 log "Running canary verification suite"
@@ -124,8 +151,8 @@ else
     get_admin 2>/dev/null || echo "VERIFICATION_FAILED")
 fi
 
-if [ "$CANARY_ADMIN" = "VERIFICATION_FAILED" ]; then
-  log "ERROR: Canary verification failed — get_admin returned an error."
+if [ "$CANARY_ADMIN" = "VERIFICATION_FAILED" ] || [ -z "$CANARY_ADMIN" ]; then
+  log "ERROR: Canary verification failed — get_admin returned an error. Verified canary ID was not updated."
   exit 1
 fi
 log "Canary admin verified: $CANARY_ADMIN"
@@ -139,9 +166,13 @@ else
     --source "$ADMIN_IDENTITY" \
     --network "$NETWORK" \
     -- \
-    get_version 2>/dev/null || echo "0")
+    get_version 2>/dev/null || echo "VERIFICATION_FAILED")
 fi
-log "Canary contract version: $CANARY_VERSION"
+if [ "$CANARY_VERSION" = "VERIFICATION_FAILED" ] || [ -z "$CANARY_VERSION" ] || [ "$CANARY_VERSION" = "0" ]; then
+  log "ERROR: Canary verification failed — get_version returned '${CANARY_VERSION}'. Verified canary ID was not updated."
+  exit 1
+fi
+log "Canary contract version verified: $CANARY_VERSION"
 
 # Submit a canary test score
 log "Submitting canary test score"
@@ -200,6 +231,14 @@ if ! echo "$CANARY_SCORE" | grep -q "50"; then
   exit 1
 fi
 
+# ── Promote verified canary ID ────────────────────────────────────────
+if [ "$DRY_RUN" != true ]; then
+  promote_canary_id "$CANARY_CONTRACT_ID"
+  log "Canary candidate verified and atomically promoted to: $CONTRACT_ID_FILE"
+else
+  echo "[dry-run] Promote verified canary ID $CANARY_CONTRACT_ID atomically to $CONTRACT_ID_FILE"
+fi
+
 # ── Canary summary ────────────────────────────────────────────────────
 echo ""
 log "── Canary deployment complete ──"
@@ -212,7 +251,7 @@ log "Log file:   $LOG_FILE"
 log "────────────────────────────────"
 echo ""
 if [ "$DRY_RUN" != true ]; then
-  log "Canary deployment ID saved to: $CONTRACT_ID_FILE"
+  log "Verified canary deployment ID saved to: $CONTRACT_ID_FILE"
 fi
 log "Review the canary results before proceeding to full production deployment."
 log "To promote: ./deploy.sh $NETWORK $ADMIN_IDENTITY $SERVICE_ADDRESS"

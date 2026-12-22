@@ -10,7 +10,7 @@ from typing import Optional
 class RiskScore(BaseModel):
     benford_flag: bool
     benford_score: int = Field(ge=0, le=100)
-    commitment: Optional[str] = None
+    commitment: Optional[str]
     confidence: int = Field(ge=0, le=100)
     ml_flag: bool
     ml_score: int = Field(ge=0, le=100)
