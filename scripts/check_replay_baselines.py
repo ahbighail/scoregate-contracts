@@ -9,11 +9,13 @@ failure-injection run it pins every per-entry accepted/rejected tally. A fixture
 count differs from its number of entries, or a failure scenario that reports an error, fails
 regardless of the baseline. Baselines change only through a reviewed commit that runs --update.
 """
+import argparse
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 REPLAY_DIR = os.path.join(ROOT, "tools", "replay")
@@ -32,7 +34,7 @@ FAILURE_INJECTION_SCENARIOS = [
 
 
 def run_replay(*args):
-    cmd = ["cargo", "run", "-q", "--manifest-path", os.path.join(REPLAY_DIR, "Cargo.toml"), "--"] + list(args)
+    cmd = ["cargo", "run", "--locked", "-q", "--manifest-path", os.path.join(REPLAY_DIR, "Cargo.toml"), "--"] + list(args)
     done = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
     if done.returncode != 0:
         sys.exit("replay %s failed (exit %d):\n%s" % (" ".join(args), done.returncode, done.stderr))
@@ -165,13 +167,10 @@ def diff_section(expected, actual):
 def main():
     problems = []
     actual = collect(problems)
-    if "--update" in sys.argv:
+    if args.update:
         if problems:
             sys.exit("not updating the baseline:\n  " + "\n  ".join(problems))
-        os.makedirs(os.path.dirname(BASELINE), exist_ok=True)
-        with open(BASELINE, "w", encoding="utf-8", newline="\n") as handle:
-            json.dump(actual, handle, indent=2, sort_keys=True)
-            handle.write("\n")
+        write_baseline_atomically(BASELINE, actual)
         print("wrote", os.path.relpath(BASELINE, ROOT))
         return 0
     if not os.path.isfile(BASELINE):
