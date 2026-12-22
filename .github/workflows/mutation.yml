@@ -41,22 +41,34 @@ jobs:
     steps:
       - name: Pick shards for this trigger
         id: pick
+        env:
+          SHARD_INPUT: ${{ github.event.inputs.shard }}
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            INPUT="${{ github.event.inputs.shard }}"
-            if [ "$INPUT" = "all" ]; then
-              echo 'shards=["shard-a","shard-b","shard-c","shard-d","shard-e"]' >> "$GITHUB_OUTPUT"
-            else
-              echo "shards=[\"$INPUT\"]" >> "$GITHUB_OUTPUT"
-            fi
+            case "$SHARD_INPUT" in
+              all)
+                echo 'shards=["shard-a","shard-b","shard-c","shard-d","shard-e"]' >> "$GITHUB_OUTPUT"
+                ;;
+              shard-a|shard-b|shard-c|shard-d|shard-e)
+                SHARDS_JSON=$(jq -nc --arg s "$SHARD_INPUT" '[$s]')
+                echo "shards=$SHARDS_JSON" >> "$GITHUB_OUTPUT"
+                ;;
+              *)
+                echo "::error::Unsupported shard input: '$SHARD_INPUT'. Expected one of: shard-a, shard-b, shard-c, shard-d, shard-e, all." >&2
+                exit 1
+                ;;
+            esac
             exit 0
           fi
-          DOW=$(date -u +%u)
-          case "$DOW" in
-            1|3|5) echo 'shards=["shard-a","shard-c"]' >> "$GITHUB_OUTPUT" ;;
-            2|4)   echo 'shards=["shard-b","shard-d"]' >> "$GITHUB_OUTPUT" ;;
-            7)     echo 'shards=["shard-e"]'           >> "$GITHUB_OUTPUT" ;;
-            *)     echo 'shards=["shard-a"]'           >> "$GITHUB_OUTPUT" ;;
+          SCHEDULE="${{ github.event.schedule }}"
+          case "$SCHEDULE" in
+            "0 3 * * 1,3,5") echo 'shards=["shard-a","shard-c"]' >> "$GITHUB_OUTPUT" ;;
+            "0 3 * * 2,4")   echo 'shards=["shard-b","shard-d"]' >> "$GITHUB_OUTPUT" ;;
+            "0 4 * * 0")     echo 'shards=["shard-e"]'           >> "$GITHUB_OUTPUT" ;;
+            *)
+              echo "ERROR: unexpected schedule '$SCHEDULE' for event '${{ github.event_name }}'" >&2
+              exit 1
+              ;;
           esac
 
   # ── Run a single shard ─────────────────────────────────────────────────────
@@ -92,7 +104,7 @@ jobs:
               --file src/verkle.rs \
               --file src/governance_actions.rs \
               --timeout 300 \
-              --output ../../../mutants-report-${{ matrix.shard }} \
+              --output "$GITHUB_WORKSPACE/mutants-report-${{ matrix.shard }}" \
               -- -- "$FILTER"
           else
             "$GITHUB_WORKSPACE/scripts/run-mutation-shard.sh" \
@@ -100,7 +112,7 @@ jobs:
               --file src/verkle.rs \
               --file src/governance_actions.rs \
               --timeout 300 \
-              --output ../../../mutants-report-${{ matrix.shard }}
+              --output "$GITHUB_WORKSPACE/mutants-report-${{ matrix.shard }}"
           fi
         working-directory: contracts/scoregate-score
 

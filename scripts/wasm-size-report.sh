@@ -9,6 +9,10 @@ EXPLICIT_WASM=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --top)
+      if [[ $# -lt 2 || ! "$2" =~ ^[1-9][0-9]*$ ]]; then
+        echo "Error: --top requires a positive integer (got: '${2:-}')" >&2
+        exit 1
+      fi
       TOP="$2"
       shift 2
       ;;
@@ -46,13 +50,20 @@ elif [[ ! -f "$WASM_PATH" ]]; then
   fi
 fi
 
+if [[ -n "$OUTPUT" && "$OUTPUT" -ef "$WASM_PATH" ]]; then
+  echo "Error: Output path '$OUTPUT' resolves to the same file as input WASM binary '$WASM_PATH'" >&2
+  exit 1
+fi
+
 if ! command -v twiggy &> /dev/null; then
   echo "Error: twiggy is not installed. Install it with: cargo install twiggy" >&2
   exit 1
 fi
 
 generate_report() {
-  echo "# WASM Binary Size Report: scoregate-score.wasm"
+  local artifact_name
+  artifact_name="$(basename "$WASM_PATH")"
+  echo "# WASM Binary Size Report: $artifact_name"
   echo ""
   echo "Binary: $WASM_PATH"
   echo "Binary Size: $(wc -c < "$WASM_PATH" | tr -d ' ') bytes"
@@ -71,9 +82,16 @@ generate_report() {
 }
 
 if [[ -n "$OUTPUT" ]]; then
+  TMPFILE="$(dirname "$OUTPUT")/.wasm-size-report-$$.tmp"
   mkdir -p "$(dirname "$OUTPUT")"
-  generate_report > "$OUTPUT"
-  echo "WASM size report written to: $OUTPUT"
+  if generate_report > "$TMPFILE"; then
+    mv "$TMPFILE" "$OUTPUT"
+    echo "WASM size report written to: $OUTPUT"
+  else
+    rm -f "$TMPFILE"
+    echo "Error: report generation failed; previous report at $OUTPUT was not modified" >&2
+    exit 1
+  fi
 else
   generate_report
 fi

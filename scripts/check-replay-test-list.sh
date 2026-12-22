@@ -18,7 +18,7 @@ LISTING=$(cargo test -p replay --lib -- --list)
 
 MISSING=0
 for name in "${REQUIRED_TESTS[@]}"; do
-  if ! grep -Fq "${name}: test" <<<"$LISTING"; then
+  if ! grep -Fxq "${name}: test" <<<"$LISTING"; then
     echo "Missing from the replay test list: ${name}" >&2
     MISSING=1
   fi

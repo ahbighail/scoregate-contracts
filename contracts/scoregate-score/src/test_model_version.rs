@@ -11,7 +11,7 @@ use soroban_sdk::{
 };
 
 use crate::{
-    constants::{DEFAULT_UPGRADE_DELAY_SECS, MAX_MODEL_VERSIONS},
+    constants::{DEFAULT_UPGRADE_DELAY_SECS, MAX_MODEL_VERSIONS, MAX_SERVICE_SIGNERS},
     types::ModelVersionStatus,
     BatchResult, Error, ScoreGateScoreContract, ScoreGateScoreContractClient, ScoreSubmission,
 };
@@ -152,13 +152,29 @@ fn test_deprecation_is_irreversible() {
 #[test]
 fn test_registry_cap_enforced() {
     let (env, client, _) = setup();
-    // Fill the registry up to the cap.
+    // Fill only the model registry up to the cap; the signer set is untouched.
     for i in 0..MAX_MODEL_VERSIONS {
         client.register_model_version(&Vec::new(&env), &i);
     }
-    // One more registration must be rejected.
+    // One more registration must be rejected with the model-specific capacity
+    // error, not the service signer set error.
     let result = client.try_register_model_version(&Vec::new(&env), &MAX_MODEL_VERSIONS);
     assert_eq!(result, Err(Ok(Error::ModelVersionRegistryFull)));
+    assert_ne!(result, Err(Ok(Error::ServiceSetFull)));
+}
+
+#[test]
+fn test_service_signer_capacity_still_reports_service_set_full() {
+    let (env, client, _) = setup();
+    // Fill the service signer set up to its cap (the model registry is untouched).
+    for _ in 0..MAX_SERVICE_SIGNERS {
+        let signer = Address::generate(&env);
+        client.add_service_signer(&Vec::new(&env), &signer);
+    }
+    // One more signer must still be rejected with the existing signer-set error.
+    let extra = Address::generate(&env);
+    let result = client.try_add_service_signer(&Vec::new(&env), &extra);
+    assert_eq!(result, Err(Ok(Error::ServiceSetFull)));
 }
 
 // ── Batch: per-entry deprecated-version rejection ─────────────────────────────

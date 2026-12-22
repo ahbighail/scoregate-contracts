@@ -50,7 +50,7 @@ fn bench_reconcile_state(c: &mut Criterion) {
             // Take two snapshots via the client's checksum method.
             let snap_a = client.try_compute_state_checksum(&Vec::new(&env)).unwrap().unwrap();
             let snap_b = client.try_compute_state_checksum(&Vec::new(&env)).unwrap().unwrap();
-            let _ = black_box(client.try_reconcile_state(&Vec::new(&env), &snap_a, &snap_b));
+            black_box(client.try_reconcile_state(&Vec::new(&env), &snap_a, &snap_b).unwrap().unwrap());
         });
     });
 
@@ -77,7 +77,7 @@ fn bench_reconcile_state(c: &mut Criterion) {
             // Take two snapshots after the score is submitted.
             let snap_a = client.try_compute_state_checksum(&Vec::new(&env)).unwrap().unwrap();
             let snap_b = client.try_compute_state_checksum(&Vec::new(&env)).unwrap().unwrap();
-            let _ = black_box(client.try_reconcile_state(&Vec::new(&env), &snap_a, &snap_b));
+            black_box(client.try_reconcile_state(&Vec::new(&env), &snap_a, &snap_b).unwrap().unwrap());
         });
     });
 

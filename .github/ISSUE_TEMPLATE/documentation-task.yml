@@ -2,7 +2,7 @@ name: "\U0001F4DA Documentation task"
 description: Add or correct README.md, CONTRIBUTING.md, or docs/ content to match actual contract behavior.
 title: "[Docs] "
 labels:
-  - "type: documentation"
+  - "documentation"
 body:
   - type: markdown
     attributes:

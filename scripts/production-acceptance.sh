@@ -38,9 +38,14 @@ export PATH="$HOME/.cargo/bin:$PATH"
 
 mkdir -p "$(dirname "$OUTPUT")"
 
-RUN_ID="${RUN_ID:-prod-acceptance-$(date -u +%Y%m%dT%H%M%SZ)}"
+RUN_ID="${RUN_ID:-prod-acceptance-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
 LOG_DIR="target/production-acceptance/$RUN_ID"
-mkdir -p "$LOG_DIR"
+if [[ -d "$LOG_DIR" ]]; then
+  echo "RUN_DIR already exists: $LOG_DIR — refusing to reuse" >&2
+  exit 1
+fi
+mkdir -p "$(dirname "$LOG_DIR")"
+mkdir "$LOG_DIR"
 
 REPORT_TMP="$LOG_DIR/report.md"
 WASM_PATH="target/wasm32-unknown-unknown/release/scoregate_score.wasm"
@@ -137,6 +142,19 @@ run_step() {
   echo "Repository: $REPOSITORY"
   echo "Commit: $(git rev-parse HEAD 2>/dev/null || echo unknown)"
   echo "Branch: $(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"
+
+  _dirty_files="$(git diff --name-only HEAD 2>/dev/null || true)"
+  if [[ -n "$_dirty_files" ]]; then
+    echo "SOURCE_DIRTY=true"
+    echo "> ⚠️ Working tree has local edits — recorded commit may not reproduce this output"
+    if [[ -n "${READY_GPG_KEY:-}" ]]; then
+      echo "Signing requires a clean working tree" >&2
+      exit 1
+    fi
+  else
+    echo "SOURCE_DIRTY=false"
+  fi
+
   echo "Operator: ${READY_SIGNER_NAME:-UNSIGNED}"
   echo "Decision authority: ${READY_DECISION_AUTHORITY:-UNSIGNED}"
   echo "Canary rehearsal report: ${CANARY_REHEARSAL_REPORT:-not-attached}"
@@ -206,6 +224,14 @@ if [[ -n "${READY_GPG_KEY:-}" ]]; then
     exit 127
   fi
   gpg --batch --yes --local-user "$READY_GPG_KEY" --detach-sign --armor "$OUTPUT"
+else
+  # Remove any stale detached signature left by a previous signed run so reviewers
+  # cannot mistake it for a signature covering the current (unsigned) report.
+  for _stale_sig in "${OUTPUT}.sig" "${OUTPUT}.asc"; do
+    if [[ -f "$_stale_sig" ]]; then
+      rm -f "$_stale_sig"
+    fi
+  done
 fi
 echo "production readiness report written to $OUTPUT"
 exit "$STATUS"
