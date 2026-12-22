@@ -297,46 +297,15 @@ jobs:
       #   (b) a git source with an explicit `rev` lock
       # Path-only entries (workspace members) are explicitly allowed.
       # Any entry from an unknown registry causes the job to fail.
+      - name: Verify release workflow action pins
+        run: |
+          python3 -m unittest tests/test_check_release_action_pins.py
+          python3 tools/check_release_action_pins.py .github/workflows/release.yml
+
       - name: Verify Cargo.lock registry sources
         run: |
-          python3 - <<'EOF'
-          import re, sys
-
-          with open("Cargo.lock") as f:
-              content = f.read()
-
-          ALLOWED_REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
-
-          # Parse [[package]] blocks
-          blocks = re.split(r'\n\[\[package\]\]', content)
-          violations = []
-          for block in blocks:
-              name_m = re.search(r'name\s*=\s*"([^"]+)"', block)
-              src_m  = re.search(r'source\s*=\s*"([^"]+)"', block)
-              if not name_m:
-                  continue
-              name = name_m.group(1)
-              if not src_m:
-                  # No source = workspace path crate; allowed.
-                  continue
-              src = src_m.group(1)
-              if src == ALLOWED_REGISTRY:
-                  continue
-              if src.startswith("git+") and "rev=" in src:
-                  continue  # pinned git source
-              violations.append(f"  {name}: {src}")
-
-          if violations:
-              print("ERROR: Cargo.lock contains unexpected or unpinned registry sources:")
-              for v in violations:
-                  print(v)
-              print("")
-              print("Only crates.io and git sources with a pinned rev are permitted.")
-              print("See docs/supply-chain.md for the policy.")
-              sys.exit(1)
-
-          print(f"OK: all Cargo.lock registry sources verified.")
-          EOF
+          python3 -m unittest tests/test_check_cargo_lock_sources.py
+          python3 tools/check_cargo_lock_sources.py Cargo.lock
 
       # ── Step 3: Build WASM and produce a signed SHA-256 manifest ─────────────
       - name: Build release WASM
