@@ -168,11 +168,53 @@ run_manifest_rejects_unexpected_key_case() {
   assert_contains "$output" "unexpected manifest key 'SECRET_KEY'"
 }
 
+run_manifest_rejects_duplicate_key_case() {
+  local stub_dir="$TMP_DIR/stubs-dup-manifest"
+  local dup_manifest="$TMP_DIR/dup.env"
+  local output="$TMP_DIR/dup-manifest.out"
+  make_stub_bin_dir "$stub_dir"
+  write_common_stubs "$stub_dir" "1.81.0" "1.81.0"
+  write_stellar_stub "$stub_dir" "21.0.0"
+
+  cp "$ROOT_DIR/deploy/manifests/testnet.env" "$dup_manifest"
+  local first_line
+  first_line="$(grep -n '^RPC_URL=' "$dup_manifest" | cut -d: -f1)"
+  echo 'RPC_URL="https://evil.example.invalid"' >>"$dup_manifest"
+  local second_line
+  second_line="$(wc -l <"$dup_manifest" | tr -d ' ')"
+
+  if PATH="$stub_dir:$PATH" bash "$ROOT_DIR/deploy.sh" --check-toolchain --manifest "$dup_manifest" testnet >"$output" 2>&1; then
+    echo "expected duplicate key manifest to fail" >&2
+    exit 1
+  fi
+
+  assert_contains "$output" "duplicate manifest key 'RPC_URL'"
+  assert_contains "$output" "line $first_line"
+  assert_contains "$output" "line $second_line"
+}
+
+run_manifest_value_with_equals_case() {
+  local stub_dir="$TMP_DIR/stubs-eq-manifest"
+  local eq_manifest="$TMP_DIR/eq.env"
+  local output="$TMP_DIR/eq-manifest.out"
+  make_stub_bin_dir "$stub_dir"
+  write_common_stubs "$stub_dir" "1.81.0" "1.81.0"
+  write_stellar_stub "$stub_dir" "21.0.0"
+
+  sed 's|^RPC_URL=.*|RPC_URL="https://soroban-testnet.stellar.org/?token=abc=123"|' \
+    "$ROOT_DIR/deploy/manifests/testnet.env" >"$eq_manifest"
+
+  PATH="$stub_dir:$PATH" bash "$ROOT_DIR/deploy.sh" --check-toolchain --manifest "$eq_manifest" testnet >"$output" 2>&1
+  assert_contains "$output" "Manifest validated and toolchain drift check passed."
+}
+
 run_help_case
 run_help_marker_integrity_case
 run_success_case
 run_rust_drift_case
 run_cli_drift_case
 run_manifest_rejects_unexpected_key_case
+run_manifest_rejects_duplicate_key_case
+run_manifest_value_with_equals_case
 
 echo "deploy.sh manifest/toolchain tests passed"

@@ -14,14 +14,27 @@ if ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
   exit 2
 fi
 
+if ! git cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null; then
+  echo "event schema check: head commit '$HEAD_SHA' is unavailable" >&2
+  exit 2
+fi
+
 # Check event definitions across all contracts in the repository:
 # scoregate-score, mock-amm, mock-lending (contracts/*/src/events.rs),
 # and scoregate-aggregator (contracts/scoregate-aggregator/src/lib.rs).
+#
+# Discovery and the arity scan below both read from the HEAD_SHA tree
+# (via `git ls-tree`/`git show`), never the working tree. The schema-diff
+# stage above already compares BASE_SHA and HEAD_SHA as named commits; if
+# discovery instead globbed the filesystem and the arity scan opened those
+# literal paths, a historical comparison (e.g. two old commits) would scan
+# whatever happens to be checked out right now instead of the code that
+# was actually part of the requested revision.
 EVENT_FILES=()
-for f in contracts/*/src/events.rs; do
-  [ -f "$f" ] && EVENT_FILES+=("$f")
-done
-if [ -f "contracts/scoregate-aggregator/src/lib.rs" ]; then
+while IFS= read -r f; do
+  [ -n "$f" ] && EVENT_FILES+=("$f")
+done < <(git ls-tree -r --name-only "$HEAD_SHA" | grep -E '^contracts/[^/]+/src/events\.rs$')
+if git cat-file -e "$HEAD_SHA:contracts/scoregate-aggregator/src/lib.rs" 2>/dev/null; then
   EVENT_FILES+=("contracts/scoregate-aggregator/src/lib.rs")
 fi
 
@@ -38,7 +51,7 @@ for required_file in \
       break
     fi
   done
-  if [ "$found" = false ] && [ -f "$required_file" ]; then
+  if [ "$found" = false ] && git cat-file -e "$HEAD_SHA:$required_file" 2>/dev/null; then
     EVENT_FILES+=("$required_file")
   fi
 done
@@ -65,19 +78,31 @@ done
 
 # ── 2. Topic arity check (Soroban host limit <= 4 topics) ──────────────────
 # Soroban host limits the topic tuple of any emitted event to at most 4 ScVal elements.
-python3 - "${EVENT_FILES[@]}" <<'EOF'
+# File content is read from the HEAD_SHA tree (via `git show <tree>:<path>`),
+# the same revision the schema-diff stage above already compares against,
+# rather than from the working tree.
+python3 - "$HEAD_SHA" "${EVENT_FILES[@]}" <<'EOF'
+import subprocess
 import sys
 
-files = sys.argv[1:]
+head_sha = sys.argv[1]
+files = sys.argv[2:]
 max_topics = 4
 failed = False
 
 for file_path in files:
     try:
-        with open(file_path, "r", encoding="utf-8") as f:
-            lines = f.readlines()
-    except Exception as e:
-        print(f"event schema check: error reading {file_path}: {e}", file=sys.stderr)
+        content = subprocess.run(
+            ["git", "show", f"{head_sha}:{file_path}"],
+            check=True, capture_output=True,
+        ).stdout.decode("utf-8")
+        lines = content.splitlines(keepends=True)
+    except subprocess.CalledProcessError as e:
+        print(
+            f"event schema check: error reading {head_sha}:{file_path}: "
+            f"{e.stderr.decode('utf-8', errors='replace')}",
+            file=sys.stderr,
+        )
         sys.exit(2)
 
     for i, line in enumerate(lines):

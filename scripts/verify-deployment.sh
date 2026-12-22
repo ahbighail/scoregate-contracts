@@ -37,6 +37,7 @@ PASS=0
 FAIL=0
 WARN=0
 SKIPPED=0
+PLANNED=0
 
 check() {
   local label="$1"
@@ -56,17 +57,35 @@ fail_check() {
   FAIL=$((FAIL + 1))
 }
 
+# plan_check <label> <detail>: record a check that would run in a live verification. Used only in
+# dry-run mode so planned checks are clearly distinguished from observed results.
+plan_check() {
+  log "  PLAN: $1 ($2)"
+  PLANNED=$((PLANNED + 1))
+}
+
+# invoke_contract <function> [args...]: the single entry point for contract calls. In dry-run mode
+# it never invokes the CLI; it records the planned call and returns a non-zero status so callers
+# take their failure/plan path without touching the deployment.
+invoke_contract() {
+  if [ "$DRY_RUN" = true ]; then
+    plan_check "invoke $1" "dry-run: contract call not executed"
+    return 1
+  fi
+  soroban contract invoke \
+    --id "$CONTRACT_ID" \
+    --source "$ADMIN_IDENTITY" \
+    --network "$NETWORK" \
+    -- \
+    "$@"
+}
+
 # read_value <function> [args...]: call a contract view function, keeping its exit status apart
 # from its output. Sets READ_OK (true only when the call succeeded) and READ_VALUE (stdout with one
 # pair of surrounding double quotes removed). A failed call never yields a value.
 read_value() {
   local out
-  if out=$(soroban contract invoke \
-    --id "$CONTRACT_ID" \
-    --source "$ADMIN_IDENTITY" \
-    --network "$NETWORK" \
-    -- \
-    "$@" 2>/dev/null); then
+  if out=$(invoke_contract "$@" 2>/dev/null); then
     READ_OK=true
     READ_VALUE="${out#\"}"
     READ_VALUE="${READ_VALUE%\"}"
@@ -81,6 +100,10 @@ read_value() {
 # fails; nothing is substituted for a failed read.
 check_number_in_range() {
   local label="$1" fn="$2" min="$3" max="$4"
+  if [ "$DRY_RUN" = true ]; then
+    plan_check "$label" "dry-run: $fn not called"
+    return 0
+  fi
   read_value "$fn"
   if [ "$READ_OK" != true ]; then
     fail_check "$label" "$fn call failed"
@@ -95,33 +118,31 @@ check_number_in_range() {
 
 log "Verifying deployment on $NETWORK (contract=$CONTRACT_ID)"
 log "Admin: $ADMIN_ADDRESS"
+if [ "$DRY_RUN" = true ]; then
+  log "DRY-RUN: no contract calls will be executed; planned checks are reported as PLAN"
+fi
 echo ""
 
 # ── 1. Basic state checks ──────────────────────────────
 log "1. Basic state checks"
 
-ADMIN=$(soroban contract invoke \
-  --id "$CONTRACT_ID" \
-  --source "$ADMIN_IDENTITY" \
-  --network "$NETWORK" \
-  -- \
-  get_admin 2>/dev/null || echo "VERIFY_FAILED")
-if [ "$ADMIN" != "VERIFY_FAILED" ]; then
-  check "get_admin returns valid address" "$ADMIN"
+if [ "$DRY_RUN" = true ]; then
+  plan_check "get_admin returns valid address" "dry-run: get_admin not called"
+  plan_check "get_service returns valid address" "dry-run: get_service not called"
 else
-  check "get_admin returns valid address" "FAIL"
-fi
+  ADMIN=$(invoke_contract get_admin 2>/dev/null || echo "VERIFY_FAILED")
+  if [ "$ADMIN" != "VERIFY_FAILED" ]; then
+    check "get_admin returns valid address" "$ADMIN"
+  else
+    check "get_admin returns valid address" "FAIL"
+  fi
 
-SERVICE=$(soroban contract invoke \
-  --id "$CONTRACT_ID" \
-  --source "$ADMIN_IDENTITY" \
-  --network "$NETWORK" \
-  -- \
-  get_service 2>/dev/null || echo "VERIFY_FAILED")
-if [ "$SERVICE" != "VERIFY_FAILED" ]; then
-  check "get_service returns valid address" "$SERVICE"
-else
-  check "get_service returns valid address" "FAIL"
+  SERVICE=$(invoke_contract get_service 2>/dev/null || echo "VERIFY_FAILED")
+  if [ "$SERVICE" != "VERIFY_FAILED" ]; then
+    check "get_service returns valid address" "$SERVICE"
+  else
+    check "get_service returns valid address" "FAIL"
+  fi
 fi
 
 # CONTRACT_VERSION is positive; get_version returns a u32.
@@ -129,16 +150,20 @@ check_number_in_range "get_version returns non-zero" get_version 1 4294967295
 
 # is_paused returns a boolean. An unreadable or malformed pause state is a failure; only a
 # readable true is a (non-critical) warning.
-read_value is_paused
-if [ "$READ_OK" != true ]; then
-  fail_check "Contract pause state is readable" "is_paused call failed"
-elif [ "$READ_VALUE" = "false" ]; then
-  check "Contract is not paused" "true"
-elif [ "$READ_VALUE" = "true" ]; then
-  WARN=$((WARN + 1))
-  log "  WARN: Contract is paused (is_paused=true)"
+if [ "$DRY_RUN" = true ]; then
+  plan_check "Contract pause state is readable" "dry-run: is_paused not called"
 else
-  fail_check "Contract pause state is readable" "is_paused returned '$READ_VALUE', expected true or false"
+  read_value is_paused
+  if [ "$READ_OK" != true ]; then
+    fail_check "Contract pause state is readable" "is_paused call failed"
+  elif [ "$READ_VALUE" = "false" ]; then
+    check "Contract is not paused" "true"
+  elif [ "$READ_VALUE" = "true" ]; then
+    WARN=$((WARN + 1))
+    log "  WARN: Contract is paused (is_paused=true)"
+  else
+    fail_check "Contract pause state is readable" "is_paused returned '$READ_VALUE', expected true or false"
+  fi
 fi
 
 # 0 disables the finality buffer and is valid; the setter rejects more than 24 hours.
@@ -165,6 +190,9 @@ json_number() {
 if [ "$SKIP_SMOKE" = true ]; then
   SKIPPED=$((SKIPPED + 1))
   log "  SKIPPED: functional smoke tests (--skip-smoke); the submit/read round trip was NOT verified"
+elif [ "$DRY_RUN" = true ]; then
+  plan_check "Smoke test score submission" "dry-run: submit_score not called"
+  plan_check "Smoke test round trip" "dry-run: get_score not called"
 else
   # A pair that no earlier run can have written (S + 8 hex digits of the start time, 9 characters),
   # a timestamp from this run, and a score that is read back and compared, so a pre-existing record
@@ -173,11 +201,7 @@ else
   TEST_PAIR=$(printf 'S%08x' $((TEST_TIMESTAMP % 4294967296)))
   TEST_SCORE=42
 
-  if SUBMIT_RESULT=$(soroban contract invoke \
-    --id "$CONTRACT_ID" \
-    --source "$ADMIN_IDENTITY" \
-    --network "$NETWORK" \
-    -- \
+  if SUBMIT_RESULT=$(invoke_contract \
     submit_score \
     --signers "[]" \
     --wallet "$ADMIN_ADDRESS" \
@@ -190,11 +214,7 @@ else
     --model-version 1 \
     --attestation-input null 2>&1); then
     check "Smoke test score submission succeeded" "submitted"
-    if SCORE_JSON=$(soroban contract invoke \
-      --id "$CONTRACT_ID" \
-      --source "$ADMIN_IDENTITY" \
-      --network "$NETWORK" \
-      -- \
+    if SCORE_JSON=$(invoke_contract \
       get_score \
       --wallet "$ADMIN_ADDRESS" \
       --asset-pair "$TEST_PAIR" 2>/dev/null); then
@@ -219,61 +239,81 @@ echo ""
 
 # ── 3. Pending upgrade check ───────────────────────────
 log "3. Pending upgrade check"
-PENDING_UPGRADE=$(soroban contract invoke \
-  --id "$CONTRACT_ID" \
-  --source "$ADMIN_IDENTITY" \
-  --network "$NETWORK" \
-  -- \
-  get_pending_upgrade 2>/dev/null || echo "NO_PENDING_UPGRADE")
-if [ "$PENDING_UPGRADE" = "NO_PENDING_UPGRADE" ] || [ -z "$PENDING_UPGRADE" ]; then
-  check "No unexpected pending upgrade" "true"
+# get_pending_upgrade returns the pending upgrade when one exists and fails with the documented
+# empty-state contract error when none is pending. Only that contract error means "no pending
+# upgrade"; any other failure (RPC outage, transport error, unexpected output) is a failed check so
+# an operator cannot miss a proposal during an outage.
+if [ "$DRY_RUN" = true ]; then
+  plan_check "No unexpected pending upgrade" "dry-run: get_pending_upgrade not called"
 else
-  WARN=$((WARN + 1))
-  log "  WARN: Pending upgrade exists — may be intentional (governance review): $PENDING_UPGRADE"
+  PENDING_UPGRADE_OUT=$(soroban contract invoke \
+    --id "$CONTRACT_ID" \
+    --source "$ADMIN_IDENTITY" \
+    --network "$NETWORK" \
+    -- \
+    get_pending_upgrade 2>&1) && PENDING_UPGRADE_OK=true || PENDING_UPGRADE_OK=false
+  if [ "$PENDING_UPGRADE_OK" = true ]; then
+    if [ -z "$PENDING_UPGRADE_OUT" ]; then
+      check "No unexpected pending upgrade" "true"
+    else
+      WARN=$((WARN + 1))
+      log "  WARN: Pending upgrade exists — may be intentional (governance review): $PENDING_UPGRADE_OUT"
+    fi
+  elif printf '%s' "$PENDING_UPGRADE_OUT" | grep -qE 'NoPendingUpgrade|no pending upgrade'; then
+    check "No unexpected pending upgrade" "true"
+  else
+    fail_check "Pending upgrade query" "get_pending_upgrade failed: $PENDING_UPGRADE_OUT"
+  fi
+fi
 fi
 
 echo ""
 
 # ── 4. Service set check ──────────────────────────────
 log "4. Service configuration check"
-read_value get_service_signers
-if [ "$READ_OK" != true ]; then
-  fail_check "Service signers are configured" "get_service_signers call failed"
-elif [ -z "$READ_VALUE" ] || [ "$READ_VALUE" = "[]" ]; then
-  fail_check "Service signers are configured" "get_service_signers returned no signers"
+if [ "$DRY_RUN" = true ]; then
+  plan_check "Service signers are configured" "dry-run: get_service_signers not called"
 else
-  check "Service signers are configured" "$READ_VALUE"
-fi
+  read_value get_service_signers
+  if [ "$READ_OK" != true ]; then
+    fail_check "Service signers are configured" "get_service_signers call failed"
+  else
+    SIGNERS_JSON="$READ_VALUE"
+    # Count distinct signer identities in the returned array. Each entry is a quoted string; the
+    # array may be empty ("[]") or span multiple lines.
+    DISTINCT_SIGNERS=$(printf '%s' "$SIGNERS_JSON" \
+      | grep -oE '"[^"]+"' | sort -u | wc -l | tr -d ' ')
+    if [ "$DISTINCT_SIGNERS" -gt 0 ]; then
+      check "Service signers are configured" "$DISTINCT_SIGNERS"
+    else
+      fail_check "Service signers are configured" "get_service_signers returned no signer identities"
+    fi
 
-read_value get_service_threshold
-if [ "$READ_OK" != true ]; then
-  fail_check "Service threshold is set (>0)" "get_service_threshold call failed"
-elif ! [[ "$READ_VALUE" =~ ^[0-9]{1,18}$ ]]; then
-  fail_check "Service threshold is set (>0)" "get_service_threshold returned '$READ_VALUE', expected an unsigned integer"
-elif [ "$((10#$READ_VALUE))" -gt 0 ]; then
-  check "Service threshold is set (>0)" "$READ_VALUE"
-else
-  WARN=$((WARN + 1))
-  log "  WARN: Service threshold is 0 — single service key auth is in effect"
+    read_value get_service_threshold
+    if [ "$READ_OK" != true ]; then
+      fail_check "Service signing threshold is configured" "get_service_threshold call failed"
+    elif ! [[ "$READ_VALUE" =~ ^[0-9]{1,18}$ ]]; then
+      fail_check "Service signing threshold is configured" "get_service_threshold returned '$READ_VALUE', expected an unsigned integer"
+    elif [ "$((10#$READ_VALUE))" -lt 1 ]; then
+      fail_check "Service signing threshold is configured" "get_service_threshold returned $READ_VALUE, expected a positive threshold"
+    elif [ "$((10#$READ_VALUE))" -gt "$DISTINCT_SIGNERS" ]; then
+      fail_check "Service signing threshold is attainable" "threshold $READ_VALUE exceeds $DISTINCT_SIGNERS distinct signer(s)"
+    else
+      check "Service signing threshold is attainable" "$READ_VALUE of $DISTINCT_SIGNERS"
+    fi
+  fi
 fi
 
 echo ""
 
 # ── Summary ────────────────────────────────────────────
-echo ""
-log "── Verification Summary ──"
-log "PASS: $PASS"
-log "FAIL: $FAIL"
-log "WARN: $WARN"
-log "SKIPPED: $SKIPPED"
-
-if [ "$FAIL" -gt 0 ]; then
-  log "STATUS: FAILED — $FAIL check(s) failed"
-  exit 1
-else
-  log "STATUS: PASSED — All critical checks passed"
-  if [ "$WARN" -gt 0 ]; then
-    log "NOTICE: $WARN non-critical warning(s) — review recommended"
-  fi
+log "Verification summary: $PASS passed, $FAIL failed, $WARN warnings, $SKIPPED skipped, $PLANNED planned"
+if [ "$DRY_RUN" = true ]; then
+  log "DRY-RUN complete: $PLANNED planned check(s); no contract calls were executed"
+  exit 0
 fi
-echo ""
+if [ "$FAIL" -gt 0 ]; then
+  log "Deployment verification FAILED"
+  exit 1
+fi
+log "Deployment verification PASSED"

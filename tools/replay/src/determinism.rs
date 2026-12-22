@@ -249,7 +249,12 @@ pub fn compare_results(
                 divergences.push(DeterminismError::ExecutionDivergence {
                     host_version_a: result_a.host_version.clone(),
                     host_version_b: result_b.host_version.clone(),
-                    reason: format!("{} differs: {} vs {}", label, value_a, value_b),
+                    reason: format!(
+                        "{} differs: {} vs {}",
+                        label,
+                        format_optional(value_a),
+                        format_optional(value_b)
+                    ),
                 });
             }
         }

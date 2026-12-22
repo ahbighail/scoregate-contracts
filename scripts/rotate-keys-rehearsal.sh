@@ -163,101 +163,29 @@ write_report() {
   [ "$FAIL" -gt 0 ] && overall_status="failed"
   [ "$WARN" -gt 0 ] && [ "$FAIL" -eq 0 ] && overall_status="passed-with-warnings"
 
-  local report_ts total tmp
-  report_ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  total=$((PASS + FAIL + WARN))
-  tmp=$(mktemp "${REPORT_DIR}/post-action-report.tmp.XXXXXX")
-
-  if [ -f "$ACTION_LOG" ]; then
-    jq -n \
-      --arg report_type "key-rotation-rehearsal" \
-      --arg timestamp "$report_ts" \
-      --arg network "$NETWORK" \
-      --arg contract_id "${CONTRACT_ID:-}" \
-      --arg overall_status "$overall_status" \
-      --argjson passed "$PASS" \
-      --argjson failed "$FAIL" \
-      --argjson warnings "$WARN" \
-      --argjson total "$total" \
-      --arg retained "${RETAINED_SIGNER:-}" \
-      --arg retiring "${RETIRING_SIGNER:-}" \
-      --arg replacement "${REPLACEMENT_SIGNER:-}" \
-      --arg snapshot_pre "$SNAPSHOT_PRE" \
-      --arg snapshot_post "$SNAPSHOT_POST" \
-      --arg reconciliation "$RECONCILIATION_REPORT" \
-      --arg action_log_path "$ACTION_LOG" \
-      --slurpfile action_log_wrapped "$ACTION_LOG" \
-      '{
-        report_type: $report_type,
-        timestamp: $timestamp,
-        network: $network,
-        contract_id: (if $contract_id == "" then null else $contract_id end),
-        overall_status: $overall_status,
-        participants: {
-          retained: (if $retained == "" then null else $retained end),
-          retiring: (if $retiring == "" then null else $retiring end),
-          replacement: (if $replacement == "" then null else $replacement end)
-        },
-        results: {
-          passed: $passed,
-          failed: $failed,
-          warnings: $warnings,
-          total: $total
-        },
-        action_log: ($action_log_wrapped[0] // []),
-        report_files: {
-          snapshot_pre: $snapshot_pre,
-          snapshot_post: $snapshot_post,
-          reconciliation: $reconciliation,
-          action_log: $action_log_path
-        }
-      }' > "$tmp"
-  else
-    jq -n \
-      --arg report_type "key-rotation-rehearsal" \
-      --arg timestamp "$report_ts" \
-      --arg network "$NETWORK" \
-      --arg contract_id "${CONTRACT_ID:-}" \
-      --arg overall_status "$overall_status" \
-      --argjson passed "$PASS" \
-      --argjson failed "$FAIL" \
-      --argjson warnings "$WARN" \
-      --argjson total "$total" \
-      --arg retained "${RETAINED_SIGNER:-}" \
-      --arg retiring "${RETIRING_SIGNER:-}" \
-      --arg replacement "${REPLACEMENT_SIGNER:-}" \
-      --arg snapshot_pre "$SNAPSHOT_PRE" \
-      --arg snapshot_post "$SNAPSHOT_POST" \
-      --arg reconciliation "$RECONCILIATION_REPORT" \
-      --arg action_log_path "$ACTION_LOG" \
-      '{
-        report_type: $report_type,
-        timestamp: $timestamp,
-        network: $network,
-        contract_id: (if $contract_id == "" then null else $contract_id end),
-        overall_status: $overall_status,
-        participants: {
-          retained: (if $retained == "" then null else $retained end),
-          retiring: (if $retiring == "" then null else $retiring end),
-          replacement: (if $replacement == "" then null else $replacement end)
-        },
-        results: {
-          passed: $passed,
-          failed: $failed,
-          warnings: $warnings,
-          total: $total
-        },
-        action_log: [],
-        report_files: {
-          snapshot_pre: $snapshot_pre,
-          snapshot_post: $snapshot_post,
-          reconciliation: $reconciliation,
-          action_log: $action_log_path
-        }
-      }' > "$tmp"
-  fi
-
-  mv -f "$tmp" "$REPORT_FILE"
+  cat > "$REPORT_FILE" <<REPORT
+{
+  "report_type": "key-rotation-rehearsal",
+  "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+  "network": "$NETWORK",
+  "contract_id": "${CONTRACT_ID:-null}",
+  "deployed_wasm_hash": "${DEPLOYED_WASM_HASH:-null}",
+  "overall_status": "$overall_status",
+  "results": {
+    "passed": $PASS,
+    "failed": $FAIL,
+    "warnings": $WARN,
+    "total": $((PASS + FAIL + WARN))
+  },
+  "action_log": $(cat "$ACTION_LOG" 2>/dev/null || echo "[]"),
+  "report_files": {
+    "snapshot_pre": "$SNAPSHOT_PRE",
+    "snapshot_post": "$SNAPSHOT_POST",
+    "reconciliation": "$RECONCILIATION_REPORT",
+    "action_log": "$ACTION_LOG"
+  }
+}
+REPORT
   echo ""
   log "Post-action report written to: $REPORT_FILE"
 }
@@ -361,12 +289,47 @@ log ""
 preflight_fixture_participants
 
 log "Building contract WASM..."
-run cargo build --target wasm32-unknown-unknown --release -p scoregate-score 2>/dev/null || warn "Build skipped (cargo not available in dry-run)"
 WASM_PATH="target/wasm32-unknown-unknown/release/scoregate_score.wasm"
 OPT_WASM_PATH="target/wasm32-unknown-unknown/release/scoregate_score.optimized.wasm"
 
-if [ "$DRY_RUN" = false ] && [ -f "$WASM_PATH" ]; then
-  run soroban contract optimize --wasm "$WASM_PATH" 2>/dev/null || true
+# Clear any stale artifacts left over from a previous run before building, so a build or
+# optimize failure below leaves no file at these fixed paths — the deploy step can then only
+# ever pick up a WASM that was actually built/optimized successfully in this run, never a
+# stale one from before.
+rm -f "$WASM_PATH" "$OPT_WASM_PATH"
+
+if [ "$DRY_RUN" = true ]; then
+  echo "[dry-run] cargo build --target wasm32-unknown-unknown --release -p scoregate-score"
+else
+  if cargo build --target wasm32-unknown-unknown --release -p scoregate-score; then
+    pass "Contract WASM built"
+    record_action "$(next_test_id)" "build" "completed" "cargo build succeeded"
+  else
+    fail "Contract build failed"
+    record_action "$(next_test_id)" "build" "failed" "cargo build failed; aborting rehearsal to avoid deploying a stale WASM"
+    write_report
+    exit 1
+  fi
+fi
+
+if [ "$DRY_RUN" = true ]; then
+  echo "[dry-run] soroban contract optimize --wasm $WASM_PATH"
+else
+  if [ ! -f "$WASM_PATH" ]; then
+    fail "Optimizer skipped: $WASM_PATH not found after a successful build"
+    record_action "$(next_test_id)" "optimize" "failed" "$WASM_PATH missing after build"
+    write_report
+    exit 1
+  fi
+  if soroban contract optimize --wasm "$WASM_PATH"; then
+    pass "Contract WASM optimized"
+    record_action "$(next_test_id)" "optimize" "completed" "soroban contract optimize succeeded"
+  else
+    fail "WASM optimization failed"
+    record_action "$(next_test_id)" "optimize" "failed" "soroban contract optimize failed; aborting rehearsal to avoid deploying a stale optimized WASM"
+    write_report
+    exit 1
+  fi
 fi
 
 # ── Step 1: Deploy contract ──────────────────────────────────────────────────
@@ -394,6 +357,17 @@ else
   CONTRACT_ID="CAAAAA...REHEARSAL"
 fi
 log "Contract deployed: $CONTRACT_ID"
+
+if [ "$DRY_RUN" = false ] && [ -f "$OPT_WASM_PATH" ]; then
+  DEPLOYED_WASM_HASH=$(sha256sum "$OPT_WASM_PATH" | awk '{print $1}')
+  log "Deployed WASM hash: $DEPLOYED_WASM_HASH"
+  record_action "$(next_test_id)" "deploy" "completed" "Deployed contract_id=$CONTRACT_ID wasm_hash=$DEPLOYED_WASM_HASH"
+else
+  DEPLOYED_WASM_HASH="<dry-run>"
+fi
+
+ADMIN_ADDRESS=$(soroban keys address "$ADMIN_IDENTITY" 2>/dev/null || echo "<ADMIN>")
+SERVICE_ADDRESS="$ADMIN_ADDRESS"
 
 # ── Step 2: Initialize contract ──────────────────────────────────────────────
 

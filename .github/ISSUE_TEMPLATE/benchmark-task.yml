@@ -2,7 +2,7 @@ name: "\U0001F4CA Benchmark task"
 description: Measure and record resource cost (Soroban budget, WASM size) for a specific operation, especially at its worst-case bound.
 title: "[Bench] "
 labels:
-  - "type: benchmark"
+  - "performance"
 body:
   - type: markdown
     attributes:
