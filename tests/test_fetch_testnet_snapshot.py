@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 
-SCRIPT_PATH = Path(__file__).resolve().parents[1] / "fetch_testnet_snapshot.py"
+SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts" / "fetch_testnet_snapshot.py"
 
 
 def _load_module():

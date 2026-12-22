@@ -143,10 +143,52 @@ strip_quotes() {
   printf '%s' "$value"
 }
 
+# Validate a deployed contract identifier. The CLI may emit status diagnostics
+# on stderr; only a single, well-formed contract ID on stdout is accepted.
+validate_contract_id() {
+  local raw="$1"
+  local trimmed line count=0 candidate=""
+  trimmed="$(trim "$raw")"
+  if [ -z "$trimmed" ]; then
+    echo "ERROR: deployment did not return a contract identifier." >&2
+    echo "Raw deployment output:" >&2
+    printf '%s\n' "$raw" >&2
+    return 1
+  fi
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="$(trim "$line")"
+    [ -z "$line" ] && continue
+    count=$((count + 1))
+    candidate="$line"
+  done <<< "$trimmed"
+  if [ "$count" -ne 1 ]; then
+    echo "ERROR: deployment returned multiple contract identifiers; refusing to continue." >&2
+    echo "Raw deployment output:" >&2
+    printf '%s\n' "$raw" >&2
+    return 1
+  fi
+  if ! printf '%s' "$candidate" | grep -Eq '^C[A-Z2-7]{55}$'; then
+    echo "ERROR: deployment returned a malformed contract identifier: $candidate" >&2
+    echo "Raw deployment output:" >&2
+    printf '%s\n' "$raw" >&2
+    return 1
+  fi
+  printf '%s' "$candidate"
+}
+
 load_manifest() {
   [ -f "$MANIFEST_PATH" ] || die "deployment manifest not found: $MANIFEST_PATH"
 
-  local line key value line_no=0 seen_entries="" first_line
+  # Parse into a private context so values inherited from the launching
+  # environment (e.g. SCHEMA_VERSION) can never satisfy manifest checks.
+  local parsed_schema_version=""
+  local parsed_network_alias=""
+  local parsed_network_passphrase=""
+  local parsed_rpc_url=""
+  local parsed_require_mainnet_confirmation=""
+  local parsed_expected_stellar_cli_version=""
+
+  local line key value line_no=0
   while IFS= read -r line || [ -n "$line" ]; do
     line_no=$((line_no + 1))
     line="$(trim "$line")"
@@ -174,31 +216,39 @@ load_manifest() {
     seen_entries="${seen_entries}|${key}:${line_no}|"
 
     case "$key" in
-      SCHEMA_VERSION) SCHEMA_VERSION="$value" ;;
-      NETWORK_ALIAS) NETWORK_ALIAS="$value" ;;
-      NETWORK_PASSPHRASE) NETWORK_PASSPHRASE="$value" ;;
-      RPC_URL) RPC_URL="$value" ;;
-      REQUIRE_MAINNET_CONFIRMATION) REQUIRE_MAINNET_CONFIRMATION="$value" ;;
-      EXPECTED_STELLAR_CLI_VERSION) EXPECTED_STELLAR_CLI_VERSION="$value" ;;
+      SCHEMA_VERSION) parsed_schema_version="$value" ;;
+      NETWORK_ALIAS) parsed_network_alias="$value" ;;
+      NETWORK_PASSPHRASE) parsed_network_passphrase="$value" ;;
+      RPC_URL) parsed_rpc_url="$value" ;;
+      REQUIRE_MAINNET_CONFIRMATION) parsed_require_mainnet_confirmation="$value" ;;
+      EXPECTED_STELLAR_CLI_VERSION) parsed_expected_stellar_cli_version="$value" ;;
       *)
         die "unexpected manifest key '$key' in $MANIFEST_PATH; reviewed manifests must not carry secrets or undeclared fields"
         ;;
     esac
   done < "$MANIFEST_PATH"
 
-  [ "${SCHEMA_VERSION:-}" = "1" ] || die "manifest schema_version must be 1 in $MANIFEST_PATH"
-  [ -n "$NETWORK_ALIAS" ] || die "manifest missing NETWORK_ALIAS: $MANIFEST_PATH"
-  [ -n "$NETWORK_PASSPHRASE" ] || die "manifest missing NETWORK_PASSPHRASE: $MANIFEST_PATH"
-  [ -n "$RPC_URL" ] || die "manifest missing RPC_URL: $MANIFEST_PATH"
-  manifest_is_valid_network_passphrase "$NETWORK_PASSPHRASE" || die "manifest NETWORK_PASSPHRASE must be a non-empty single-line value: $MANIFEST_PATH"
-  manifest_is_valid_rpc_url "$RPC_URL" || die "manifest RPC_URL must be an HTTPS URL: $MANIFEST_PATH"
-  [ -n "$REQUIRE_MAINNET_CONFIRMATION" ] || die "manifest missing REQUIRE_MAINNET_CONFIRMATION: $MANIFEST_PATH"
-  [ -n "$EXPECTED_STELLAR_CLI_VERSION" ] || die "manifest missing EXPECTED_STELLAR_CLI_VERSION: $MANIFEST_PATH"
+  [ -n "$parsed_schema_version" ] || die "manifest missing SCHEMA_VERSION: $MANIFEST_PATH"
+  [ "$parsed_schema_version" = "1" ] || die "manifest schema_version must be 1 in $MANIFEST_PATH"
+  [ -n "$parsed_network_alias" ] || die "manifest missing NETWORK_ALIAS: $MANIFEST_PATH"
+  [ -n "$parsed_network_passphrase" ] || die "manifest missing NETWORK_PASSPHRASE: $MANIFEST_PATH"
+  [ -n "$parsed_rpc_url" ] || die "manifest missing RPC_URL: $MANIFEST_PATH"
+  manifest_is_valid_network_passphrase "$parsed_network_passphrase" || die "manifest NETWORK_PASSPHRASE must be a non-empty single-line value: $MANIFEST_PATH"
+  manifest_is_valid_rpc_url "$parsed_rpc_url" || die "manifest RPC_URL must be an HTTPS URL: $MANIFEST_PATH"
+  [ -n "$parsed_require_mainnet_confirmation" ] || die "manifest missing REQUIRE_MAINNET_CONFIRMATION: $MANIFEST_PATH"
+  [ -n "$parsed_expected_stellar_cli_version" ] || die "manifest missing EXPECTED_STELLAR_CLI_VERSION: $MANIFEST_PATH"
 
-  case "$REQUIRE_MAINNET_CONFIRMATION" in
+  case "$parsed_require_mainnet_confirmation" in
     true|false) ;;
     *) die "REQUIRE_MAINNET_CONFIRMATION must be true or false in $MANIFEST_PATH" ;;
   esac
+
+  SCHEMA_VERSION="$parsed_schema_version"
+  NETWORK_ALIAS="$parsed_network_alias"
+  NETWORK_PASSPHRASE="$parsed_network_passphrase"
+  RPC_URL="$parsed_rpc_url"
+  REQUIRE_MAINNET_CONFIRMATION="$parsed_require_mainnet_confirmation"
+  EXPECTED_STELLAR_CLI_VERSION="$parsed_expected_stellar_cli_version"
 }
 
 load_expected_rust_version() {
@@ -227,11 +277,29 @@ detect_cli() {
   die "neither 'stellar' nor 'soroban' was found in PATH"
 }
 
+# extract_semver <tool-name> <raw-banner>
+#
+# Extract the semantic version token reported by the actual tool, retaining
+# any prerelease/build suffix (e.g. "1.2.3-beta.1+build.5").
+#
+# Matching policy (see check_toolchain_versions):
+#   * The version token must be the one attached to the tool's own name in the
+#     banner (e.g. "rustc 1.80.0 (...)" or "stellar 21.0.0 (...)"); unrelated
+#     numbers printed elsewhere in the banner are ignored.
+#   * Only an exact stable release matches the reviewed manifest version.
+#     Prerelease and build-metadata suffixes are retained and therefore fail
+#     the equality check against a stable reviewed version (e.g. "1.80.0-beta.1"
+#     does not satisfy "1.80.0").
 extract_semver() {
-  local raw="$1"
+  local tool="$1"
+  local raw="$2"
   local version
-  version="$(printf '%s\n' "$raw" | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
-  [ -n "$version" ] || die "could not parse a semantic version from: $raw"
+  version="$(printf '%s\n' "$raw" \
+    | grep -Eio "(^|[^[:alnum:]_-])${tool}[[:space:]]+v?[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?" \
+    | head -n 1 \
+    | grep -Eo 'v?[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?' \
+    | sed 's/^v//' || true)"
+  [ -n "$version" ] || die "could not parse a semantic version for '$tool' from: $raw"
   printf '%s' "$version"
 }
 
@@ -244,7 +312,7 @@ check_toolchain_versions() {
   cargo_raw="$(cargo --version 2>/dev/null || true)"
   [ -n "$rust_raw" ] || die "rustc is not installed. Install Rust $EXPECTED_RUST_VERSION with: rustup toolchain install $EXPECTED_RUST_VERSION"
   [ -n "$cargo_raw" ] || die "cargo is not installed. Install Rust $EXPECTED_RUST_VERSION with: rustup toolchain install $EXPECTED_RUST_VERSION"
-  rust_actual="$(extract_semver "$rust_raw")"
+  rust_actual="$(extract_semver rustc "$rust_raw")"
   if [ "$rust_actual" != "$EXPECTED_RUST_VERSION" ]; then
     echo "Toolchain drift detected for Rust." >&2
     echo "  Expected: $EXPECTED_RUST_VERSION" >&2
@@ -260,7 +328,7 @@ check_toolchain_versions() {
 
   cli_raw="$("$CLI_BIN" --version 2>/dev/null || true)"
   [ -n "$cli_raw" ] || die "$CLI_LABEL is not installed. Install version $EXPECTED_STELLAR_CLI_VERSION before deploying."
-  cli_actual="$(extract_semver "$cli_raw")"
+  cli_actual="$(extract_semver "$CLI_BIN" "$cli_raw")"
   if [ "$cli_actual" != "$EXPECTED_STELLAR_CLI_VERSION" ]; then
     echo "Toolchain drift detected for $CLI_LABEL." >&2
     echo "  Expected: $EXPECTED_STELLAR_CLI_VERSION" >&2

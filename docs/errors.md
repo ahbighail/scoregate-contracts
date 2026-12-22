@@ -73,6 +73,7 @@ Soroban contract errors are returned as `u32` discriminant values. When a transa
 | 15 | `UnauthorizedSigner` | A signer is not in the service set | `submit_score`, `submit_consensus_score`, or `submit_scores_batch_attested` when a signer is not a member of the service set | Only include addresses added via `add_service_signer`. Check `get_service_signers()`. |
 | 16 | `InvalidThreshold` | Threshold is 0 or exceeds the set size | `set_service_threshold` or `set_admin_threshold` with `threshold == 0` or `threshold > set.len()` | Use a value in `[1, current_set_size]`. |
 | 17 | `ServiceSetFull` | Service signer set is at capacity (10 members) | `add_service_signer` when the set already has `MAX_SERVICE_SIGNERS` (10) members | Remove an existing signer before adding a new one. |
+| 17 | `ModelRegistryFull` | Alias for `ServiceSetFull`. The model registry is at capacity (`MAX_MODEL_VERSIONS` model versions registered) | `register_model_version` when the registry already holds `MAX_MODEL_VERSIONS` entries | Deprecate or remove unused model versions to free capacity, or raise the capacity via governance. Do **not** change service signer membership — that cannot free model capacity. Because this error shares discriminant `17` with `ServiceSetFull`, distinguish the two by the calling function: `register_model_version` → model registry full; `add_service_signer` → signer set full. |
 | 18 | `SignerAlreadyInSet` | Address is already a member | `add_service_signer` or `add_admin_signer` with a duplicate address | No action needed — the signer is already registered. |
 | 19 | `SignerNotInSet` | Address is not a member | `remove_service_signer` with an address not in the set | Verify the address. Check `get_service_signers()`. |
 
@@ -174,6 +175,12 @@ Soroban contract errors are returned as `u32` discriminant values. When a transa
 | 30 | `InsufficientConsensus` | Not enough models agreed within the epsilon window | `submit_consensus_score` when fewer than `k` models produced scores within `±epsilon` of the provisional median | Submit more model outputs, widen `epsilon`, or lower `k` via `set_consensus_config`. Investigate model divergence. |
 | 31 | `ConsensusInputEmpty` | Consensus submission has zero model entries | `submit_consensus_score` with an empty `submissions` vec | Supply at least one `ModelSubmission`. |
 | 32 | `InvalidConsensusConfig` | Consensus configuration parameters are invalid | `set_consensus_config` with `k == 0` or `epsilon > 100` | Use `k >= 1` and `epsilon` in `[0, 100]`. Defaults: `k = 2`, `epsilon = 5`. |
+
+### Model registry
+
+| Code | Name | Description | When returned | Client action |
+|-----:|------|-------------|---------------|---------------|
+| 17 | `ModelRegistryFull` | Alias for `ServiceSetFull`. The model registry has reached `MAX_MODEL_VERSIONS` | `register_model_version` when the registry is already at capacity | Deprecate or remove unused model versions, or raise capacity via governance. Changing service signer membership will not help. Since the discriminant (`17`) is shared with `ServiceSetFull`, use the calling function to tell them apart: `register_model_version` means the model registry is full; `add_service_signer` means the signer set is full. |
 
 ---
 
